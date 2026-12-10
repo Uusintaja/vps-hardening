@@ -1,0 +1,87 @@
+--- a/01_vps_bootstrap_ssh.sh
++++ b/01_vps_bootstrap_ssh.sh
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env bash
+ # ==============================================================================
+-# 01_vps_bootstrap_ssh.sh (v3.0 - 生产发布版)
++# 01_vps_bootstrap_ssh.sh (v3.0.1 - P0-1 修复版 / BUILD_ID: v3.0.1-vm-test-03)
+ # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 1 (Phase 0 + Phase 1)
+ #
+ # v3.0 核心升级（基于实机测试与两轮独立盲审）：
+@@ -38,7 +38,11 @@
+       return 1
+     fi
+   else
+-    read -r -p "${prompt} [y/N]: " ans
++    if ! read -r -p "${prompt} [y/N]: " ans; then
++      echo "" >&2
++      err "交互确认读取失败（stdin 遇到 EOF 或非交互终端）：${prompt}"
++      return 2
++    fi
+   fi
+   [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]
+ }
+@@ -442,16 +446,55 @@
+ fi
+ 
+ if [[ -n "$OTHER_SUDO_USERS" ]]; then
+-  while IFS= read -r legacy_user; do
++  mapfile -t LEGACY_USERS_ARR <<< "$OTHER_SUDO_USERS"
++  LEGACY_CLEANUP_FAILED=0
++  for legacy_user in "${LEGACY_USERS_ARR[@]}"; do
+     [[ -z "$legacy_user" ]] && continue
+-    if id "$legacy_user" >/dev/null 2>&1; then
+-      if pause_confirm "是否将旧管理账户 ${legacy_user} 移出 sudo 组并锁定其登录密码？"; then
+-        gpasswd -d "$legacy_user" sudo 2>/dev/null || true
+-        passwd -l "$legacy_user" >/dev/null 2>&1 || true
+-        ok "已将 ${legacy_user} 移出 sudo 组并锁定密码"
+-      fi
++    if ! id "$legacy_user" >/dev/null 2>&1; then
++      warn "旧管理账户 ${legacy_user} 已不存在，跳过清理。"
++      continue
++    fi
++    confirm_rc=0
++    pause_confirm "是否将旧管理账户 ${legacy_user} 移出 sudo 组并锁定其登录密码？" || confirm_rc=$?
++    if (( confirm_rc == 2 )); then
++      err "旧管理账户 ${legacy_user} 清理确认读取失败（EOF/非交互终端），禁止静默跳过！"
++      LEGACY_CLEANUP_FAILED=1
++      continue
++    elif (( confirm_rc != 0 )); then
++      warn "已按用户选择保留旧管理账户 ${legacy_user}（未移出 sudo 组，未锁定密码）。"
++      continue
++    fi
++
++    if ! gpasswd -d "$legacy_user" sudo; then
++      err "将旧管理账户 ${legacy_user} 移出 sudo 组失败！"
++      LEGACY_CLEANUP_FAILED=1
++      continue
++    fi
++    if ! passwd -l "$legacy_user"; then
++      err "锁定旧管理账户 ${legacy_user} 登录密码失败！"
++      LEGACY_CLEANUP_FAILED=1
++      continue
+     fi
+-  done <<< "$OTHER_SUDO_USERS"
++
++    # 清理后强制自检：sudo 组不含旧账户且 passwd -S 状态为 L
++    POST_SUDO_MEMBERS="$(getent group sudo | awk -F: '{print $4}' | tr ',' '\n')"
++    if grep -qx "$legacy_user" <<< "$POST_SUDO_MEMBERS"; then
++      err "自检失败：${legacy_user} 仍存在于 sudo 组中！"
++      LEGACY_CLEANUP_FAILED=1
++      continue
++    fi
++    POST_PASSWD_STATUS="$(passwd -S "$legacy_user" | awk '{print $2}')"
++    if [[ "$POST_PASSWD_STATUS" != "L" ]]; then
++      err "自检失败：${legacy_user} 的 passwd -S 状态为 ${POST_PASSWD_STATUS:-unknown}（预期 L）！"
++      LEGACY_CLEANUP_FAILED=1
++      continue
++    fi
++    ok "已将 ${legacy_user} 移出 sudo 组并锁定密码（自检通过：sudo 组已移除，passwd -S=${POST_PASSWD_STATUS}）"
++  done
++  if (( LEGACY_CLEANUP_FAILED != 0 )); then
++    err "旧管理账户清理未完全通过，阶段 1 判定失败（请核查上方报错）。"
++    exit 1
++  fi
+ fi
+ 
+ LATEST_KERNEL="$(find /boot -maxdepth 1 -name 'vmlinuz-*' -printf '%f\n' | sort -V | tail -n 1 | sed 's/^vmlinuz-//')"

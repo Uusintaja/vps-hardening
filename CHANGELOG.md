@@ -1,5 +1,14 @@
 # Changelog — Debian 13 (Trixie) VPS 安全加固脚本套件
 
+## v3.0.1 (2026-12-10 / BUILD_ID: v3.0.1-vm-test-03) — Stage A P0-1 修复版
+
+仅修改 `01_vps_bootstrap_ssh.sh`（`02`/`03`/`04`/`README.md`/`AGENT_RUNBOOK.md` 零改动、哈希保持不变）：
+
+### `01_vps_bootstrap_ssh.sh`
+- **[P0-1] 修复旧 `sudo` 账户清理静默跳过**：原 `while ... done <<< "$OTHER_SUDO_USERS"` 占用了循环体内的 `stdin`，导致 `pause_confirm` 读到 EOF 静默跳过清理。改为 `mapfile -t LEGACY_USERS_ARR <<< "$OTHER_SUDO_USERS"` + `for` 循环，彻底释放 `stdin`。
+- **[P0-1] 显式拦截非交互/EOF 场景**：`pause_confirm` 在 `read` 遇到 EOF 时输出 `[ERROR]` 并返回 `2`；旧账户清理循环捕获 `confirm_rc == 2` 时判定失败并以非零退出，禁止静默跳过。
+- **[P0-1] 移除 `|| true` 并增加清理后强自检**：移除 `gpasswd -d` 与 `passwd -l` 的 `|| true` 静默吞错；清理后强制复核 `getent group sudo` 不含旧账户且 `passwd -S` 状态为 `L`，任一失败输出 `[ERROR]` 并以非零退出，绝不伪造 `[OK]`。
+
 ## v3.0 (2026-12-10) — 生产发布版
 
 基于 v2.7 的第二轮零上下文独立盲审，落地 9 项高价值改进（6 项必采纳 + 3 项加分项），同时明确拒绝破坏三端零知识模型或过度工程化的提案：
