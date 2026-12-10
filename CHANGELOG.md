@@ -1,0 +1,39 @@
+# Changelog — Debian 13 (Trixie) VPS 安全加固脚本套件
+
+## v3.0 (2026-12-10) — 生产发布版
+
+基于 v2.7 的第二轮零上下文独立盲审，落地 9 项高价值改进（6 项必采纳 + 3 项加分项），同时明确拒绝破坏三端零知识模型或过度工程化的提案：
+
+### `01_vps_bootstrap_ssh.sh`
+- **[P1-1] 全链路回滚覆盖**：将 10 分钟 `ssh-rollback.timer` 的挂载点提前至 `disable/mask ssh.socket` 与可选主机密钥重建之前，并在 Gate 2 验证前重新刷新 10 分钟窗口，杜绝中途异常导致自锁。
+- **[P0-1 / P1-2] `AllowUsers` 过渡期闭环**：盘点除新建管理员外的其余 `sudo` 组成员（如预装 `ops`）；支持在 SSH 硬化过渡期临时放行旧账户，待 Gate 2 确认新通道可用后自动收紧为仅 `ADMIN_USER` 并重载 `sshd`，随后引导将旧账户移出 `sudo` 组并锁定密码。
+- **[P2-1] 消除 SIGPIPE (141)**：将 Phase 0.1 的 `systemctl list-unit-files ... | head -n 40` 替换为 `| sed -n '1,40p'`，消除 `set -Eeuo pipefail` 下的管道早退误报。
+
+### `02_vps_harden_stack.sh`
+- **[P0-2] `systemd-resolved` 自动回退**：停用 `systemd-resolved` 前记录其初始 `active`/`enabled` 状态；若 Unbound 语法检查、启动或锁前 DNS 预检失败，自动停止 Unbound 并恢复 `systemd-resolved`，避免宿主机陷入无 DNS 半成品状态。
+- **[P1-3] DNS 预检加固**：锁死 `/etc/resolv.conf` 前新增 `registry-1.docker.io` 解析预检，并对 `example.com +dnssec` 显式断言 `flags:.* ad`，确认 DNSSEC 信任锚真正生效。
+- **[P1-4] Chrony IPv6 双源探测**：将 IPv6 TCP 4460 (NTS-KE) 探测从单点 Cloudflare (`2606:4700:f1::1`) 扩展为双源（Cloudflare + `nts.netnod.se` AAAA），任一不可达即自动为 `chronyd` 启用 `-4` 防失步。
+
+### `03_vps_verify.sh`
+- 在第 06 节加密 DNS 验收中同步加入 `registry-1.docker.io` 解析校验，与 `02_vps_harden_stack.sh` 锁前基线对齐。
+
+### `04_nas_backup_ops.sh`
+- **[P1-6] 单次内存口令输入**：`prune` 与 `restore-test` 启动时通过 `read -r -s` 仅交互输入一次 `RESTIC_PASSWORD`（仅驻留当前进程内存，不落盘），并在 `EXIT` `cleanup()` 中强制 `unset RESTIC_PASSWORD`，消除单次操作 5–6 次重复输密码的痛点。
+- **[P0-3] 云端回推前 `--dry-run` 预演**：`prune` 在执行破坏性 `rclone sync --drive-use-trash=false` 前，先输出 `--dry-run` 计划变更清单并要求二次 `y/N` 确认。
+- **[P1-7] 顶层依赖预检**：启动时校验 `rclone`、`jq`、`flock`、`restic`（维护模式）及 GNU `find -regextype`（`pull` 模式），在 Synology/BusyBox 环境下快速报错并给出修复指引。
+
+---
+
+## v2.7 (2026-12-10) — 实机测试与审计优化版
+
+基于 Debian 13 (trixie, kernel 6.12) 1c1g VMware 实机测试与首轮审计报告修复：
+- **`03_vps_verify.sh` [P0]**：修复 `nft list table inet host_fw | grep -q` 在 `pipefail` 下触发 SIGPIPE (141) 假阴性；新增 Unbound/Docker 开机预热等待、分离 `alpine` 拉取与 DNS 测试、补齐 `sudo` 组与公网监听审计、Chrony 深度检查与 `--strict` 模式。
+- **`04_nas_backup_ops.sh` [P0]**：修复 `cmd_restore_test` 中 `EXIT` trap 引用函数内 `local tmp_dir` 在 `set -u` 下报 `unbound variable`；新增 `flock` 并发排他锁、`--keep-last 1` 保底线与测试替身后端告警。
+- **`02_vps_harden_stack.sh`**：修复裸 Swap 分区 UUID 单元名 `systemctl mask` 不匹配；增加锁前 DNS 预检、Chrony 5 源与 IPv6 `-4` 自动回退。
+- **`01_vps_bootstrap_ssh.sh`**：新增 10 分钟 `ssh-rollback.timer`、可选主机密钥原子重建、既有 `sudo` 组成员盘点与 Debian 13 `adduser --comment` 适配。
+
+---
+
+## v2.6 → 初版脚本套件
+
+- 落地首轮盲审全部 P0–P3 修复：Restic `--keep-within` 抗 `--time` 未来时间投毒、APT `check-apt-upgrade.sh` 真实失败巡检、NAS 48h 死人开关（64 位 hex + `>=200B`）与 20% 骤降拦截、排除 `/locks/**`、`vps-notify.sh` URL 换行净化。
