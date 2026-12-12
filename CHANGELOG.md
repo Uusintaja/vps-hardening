@@ -1,5 +1,16 @@
 # Changelog — Debian 13 (Trixie) VPS 安全加固脚本套件
 
+## v3.1.4 (2026-12-13) — 事务回滚全收口版（R5-INTERRUPT / R5-EXISTING-VALID / NFT-COMMENT / O2-EOF / R4-BACKUP-MISSING）
+
+`01_vps_bootstrap_ssh.sh`、`03_vps_verify.sh`、`04_nas_backup_ops.sh` 与 `AGENT_RUNBOOK.md` 保持与 v3.1.3 逐字节一致；收口 v3.1.3 独立复核报告发现的 1 项 P3 与 4 项 P4 代码边界：
+
+### `02_vps_harden_stack.sh`
+- **[R5-INTERRUPT 修复] 消除 Webhook 原子替换后、自检前中断的回滚缺口**：新增 `WEBHOOK_ENV_PENDING_COMMIT` 状态标志；在 `mv -f /etc/alert-webhook.env.tmp /etc/alert-webhook.env` 前置 `1`，自检通过后置 `0`；若期间触发 `SIGTERM` 或 `vps-notify.sh` 写入/`chmod` 失败，`cleanup_on_exit()` 自动从 `$WEBHOOK_ENV_BACKUP` 恢复原 `/etc/alert-webhook.env` 并清理临时文件。
+- **[R5-EXISTING-VALID 修复]** 既有 `/etc/alert-webhook.env` 校验复用 `^https?://[^[:space:]]+$` 正则，格式非法的非空旧 URL 不再被误判为有效，强制引导重新录入并先备份原文件。
+- **[NFT-COMMENT 修复]** `table inet host_fw` 重跑守卫同步先以 `grep -v '^[[:space:]]*#'` 过滤注释行，消除注释导致的假阳性提示。
+- **[O2-EOF 修复]** `restic init` 交互确认显式捕获 `pause_confirm` 退出码，非交互 EOF 返回 `2` 中止，用户选 `n` 优雅跳过。
+- **[R4-BACKUP-MISSING 修复]** `restore_dns_if_needed()` 在 `UNBOUND_PREEXISTING=1` 且原 `00-hardening.conf` 备份意外缺失时，移除本次新写入的 drop-in 再重启 `unbound`，避免加载坏配置。
+
 ## v3.1.3 (2026-12-13) — 幂等性边界全收口版（R-4 / R-5 / O-1 / O-2 / M-4）
 
 `03_vps_verify.sh` 与 `04_nas_backup_ops.sh` 保持与 v3.1.1 / v3.1.2 逐字节一致；收口 v3.1.2 独立复核报告发现的全部 5 项代码与文档告警：

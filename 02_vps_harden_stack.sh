@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 02_vps_harden_stack.sh (v3.1.3 - 全链路幂等加固版)
+# 02_vps_harden_stack.sh (v3.1.4 - 事务回滚全收口版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 2 (Phase 2 ~ Phase 6)
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -43,6 +43,7 @@ UNBOUND_PREEXISTING=0
 UNBOUND_HAD_HARDENING_CONF=0
 UNBOUND_CONF_BACKUP="/run/unbound-00-hardening.conf.pre-hardening"
 WEBHOOK_ENV_BACKUP=""
+WEBHOOK_ENV_PENDING_COMMIT=0
 RESOLVED_WAS_ACTIVE=0
 RESOLVED_WAS_ENABLED=0
 
@@ -51,7 +52,10 @@ restore_dns_if_needed() {
     warn "检测到宿主机原本已启用本地 Unbound，正在恢复原有 Unbound 配置并保持其运行..."
     if [[ "${UNBOUND_HAD_HARDENING_CONF:-0}" -eq 1 && -f "$UNBOUND_CONF_BACKUP" ]]; then
       cp -a "$UNBOUND_CONF_BACKUP" /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null || true
-    elif [[ "${UNBOUND_HAD_HARDENING_CONF:-0}" -eq 0 ]]; then
+    else
+      if [[ "${UNBOUND_HAD_HARDENING_CONF:-0}" -eq 1 ]]; then
+        warn "原 Unbound 配置备份丢失，移除本次新写入的 drop-in 以避免加载异常配置。"
+      fi
       rm -f /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null || true
     fi
     if ! (systemctl restart unbound 2>/dev/null || systemctl start unbound 2>/dev/null); then
@@ -93,7 +97,11 @@ cleanup_on_exit() {
       restore_dns_if_needed
     fi
   fi
-  rm -f "$RESOLV_BACKUP" "$UNBOUND_CONF_BACKUP" 2>/dev/null || true
+  if [[ "${WEBHOOK_ENV_PENDING_COMMIT:-0}" -eq 1 && -n "${WEBHOOK_ENV_BACKUP:-}" && -f "$WEBHOOK_ENV_BACKUP" ]]; then
+    warn "检测到新 Webhook 尚未完成自检即中断，正在恢复原有 /etc/alert-webhook.env..."
+    (umask 077; cp -a "$WEBHOOK_ENV_BACKUP" /etc/alert-webhook.env) 2>/dev/null || true
+  fi
+  rm -f /etc/alert-webhook.env.tmp "$RESOLV_BACKUP" "$UNBOUND_CONF_BACKUP" 2>/dev/null || true
   [[ -n "${WEBHOOK_ENV_BACKUP:-}" ]] && rm -f "$WEBHOOK_ENV_BACKUP" 2>/dev/null || true
   return "$rc"
 }
@@ -146,7 +154,7 @@ if [[ -f /etc/nftables.conf ]]; then
     warn "【高危冲突告警】检测到 /etc/nftables.conf 中已存在文档 2 规则标记（cn_ipv4 或 443 端口）！"
     warn "继续执行阶段 2 将覆盖 /etc/nftables.conf 并重新开放过渡期公网 22/TCP，破坏隐身管理平面。"
     confirm_guard "确认你明确知晓风险并仍要继续覆盖？"
-  elif grep -q 'table inet host_fw' /etc/nftables.conf 2>/dev/null; then
+  elif grep -v '^[[:space:]]*#' /etc/nftables.conf 2>/dev/null | grep -q 'table inet host_fw'; then
     warn "检测到本主机已配置 table inet host_fw，似乎已执行过阶段 2 加固。"
     confirm_guard "确认仍要重复执行阶段 2 脚本？"
   fi
@@ -708,9 +716,10 @@ systemctl restart systemd-journald
 info "=== Phase 6.2：配置统一离机告警与入侵检测 ==="
 KEEP_EXISTING_WEBHOOK=0
 WEBHOOK_ENV_BACKUP=""
+WEBHOOK_ENV_PENDING_COMMIT=0
 if [[ -s /etc/alert-webhook.env ]]; then
   EXISTING_WEBHOOK_URL="$(bash -c 'source /etc/alert-webhook.env 2>/dev/null || true; printf "%s" "${WEBHOOK_URL:-}"' 2>/dev/null || true)"
-  if [[ -n "$EXISTING_WEBHOOK_URL" ]]; then
+  if [[ "$EXISTING_WEBHOOK_URL" =~ ^https?://[^[:space:]]+$ ]]; then
     info "检测到已存在有效的 /etc/alert-webhook.env 配置（已隐藏 URL 内容）。"
     set +e
     pause_confirm "是否保留现有告警配置？（选 Y 保留，选 N 重新录入）"
@@ -725,6 +734,10 @@ if [[ -s /etc/alert-webhook.env ]]; then
       WEBHOOK_ENV_BACKUP="/run/alert-webhook.env.pre-hardening"
       (umask 077; cp -a /etc/alert-webhook.env "$WEBHOOK_ENV_BACKUP")
     fi
+  else
+    warn "检测到现有 /etc/alert-webhook.env 中的 Webhook URL 为空或格式无效，将重新引导配置。"
+    WEBHOOK_ENV_BACKUP="/run/alert-webhook.env.pre-hardening"
+    (umask 077; cp -a /etc/alert-webhook.env "$WEBHOOK_ENV_BACKUP")
   fi
 fi
 
@@ -767,6 +780,7 @@ if [[ "$KEEP_EXISTING_WEBHOOK" -eq 0 ]]; then
     done
   fi
 
+  WEBHOOK_ENV_PENDING_COMMIT=1
   (
     umask 077
     printf 'WEBHOOK_MODE=%q\nWEBHOOK_URL=%q\nTELEGRAM_CHAT_ID=%q\n' \
@@ -835,9 +849,11 @@ if ! /usr/local/sbin/vps-notify.sh "VPS Self-Test on $(hostname)" "Alert pipelin
     rm -f "$WEBHOOK_ENV_BACKUP" 2>/dev/null || true
     WEBHOOK_ENV_BACKUP=""
   fi
+  WEBHOOK_ENV_PENDING_COMMIT=0
   err "告警通道自检推送失败，请检查网络连通性或 Webhook URL。"
   exit 1
 fi
+WEBHOOK_ENV_PENDING_COMMIT=0
 if [[ -n "$WEBHOOK_ENV_BACKUP" ]]; then
   rm -f "$WEBHOOK_ENV_BACKUP" 2>/dev/null || true
   WEBHOOK_ENV_BACKUP=""
@@ -1000,9 +1016,17 @@ if [[ -f /etc/restic/rclone.conf ]]; then
   chown root:root /etc/restic/rclone.conf && chmod 0600 /etc/restic/rclone.conf
   if [[ -f /etc/restic/pass ]] && timeout 20 bash -c 'set -a && source /etc/restic/env && restic cat config' >/dev/null 2>&1; then
     ok "检测到远端 Restic 仓库已初始化，跳过 restic init。"
-  elif pause_confirm "检测到 /etc/restic/rclone.conf，是否现在执行首次 restic init？"; then
-    bash -c 'set -a && source /etc/restic/env && restic init'
-    ok "Restic 远端仓库初始化成功"
+  else
+    set +e
+    pause_confirm "检测到 /etc/restic/rclone.conf，是否现在执行首次 restic init？"
+    restic_init_rc=$?
+    set -e
+    if [[ "$restic_init_rc" -eq 2 ]]; then
+      exit 2
+    elif [[ "$restic_init_rc" -eq 0 ]]; then
+      bash -c 'set -a && source /etc/restic/env && restic init'
+      ok "Restic 远端仓库初始化成功"
+    fi
   fi
 else
   warn "尚未上传 /etc/restic/rclone.conf。稍后上传并锁定 0600 权限后，手动执行："
