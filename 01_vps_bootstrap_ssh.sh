@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 01_vps_bootstrap_ssh.sh (v3.0.1 - P0-1 修复版 / BUILD_ID: v3.0.1-vm-test-03)
+# 01_vps_bootstrap_ssh.sh (v3.1.0 - 实机全链路优化版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 1 (Phase 0 + Phase 1)
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -18,6 +18,8 @@
 #       chmod +x 01_vps_bootstrap_ssh.sh && ./01_vps_bootstrap_ssh.sh
 # ==============================================================================
 set -Eeuo pipefail
+umask 022
+export SYSTEMD_PAGER=""
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 info()  { printf "${CYAN}[INFO]${NC} %s\n" "$*"; }
@@ -277,6 +279,7 @@ cat <<'EOF' > /etc/logrotate.d/sudo
     create 0600 root root
 }
 EOF
+chmod 0644 /etc/logrotate.d/sudo && chown root:root /etc/logrotate.d/sudo
 touch /var/log/sudo.log && chmod 0600 /var/log/sudo.log && chown root:root /var/log/sudo.log
 
 groupadd -f wheel
@@ -395,6 +398,8 @@ PerSourcePenalties authfail:10s noauth:2s grace-exceeded:30s min:15s max:5m over
 PerSourceNetBlockSize 32:64
 PerSourcePenaltyExemptList 127.0.0.0/8
 EOF
+chmod 0644 /etc/ssh/sshd_config.d/00-hardening.conf
+chown root:root /etc/ssh/sshd_config.d/00-hardening.conf
 
 if ! sshd -t; then
   err "sshd -t 语法预检失败，立即执行回滚！"
@@ -426,8 +431,7 @@ echo "    ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password ${
 
 if pause_confirm "新终端 ${ADMIN_USER} PQC 公钥登录与 sudo 均已验证成功？选 Y 将拆除自动回滚定时器" 300; then
   systemctl stop ssh-rollback.timer 2>/dev/null || true
-  rm -rf "$SSH_BACKUP_DIR"
-  ok "SSH 硬化已提交固化，自动回滚定时器已拆除"
+  ok "SSH 硬化已通过 Gate 2，自动回滚定时器已拆除"
 else
   warn "未确认成功或等待超时，立即回滚 SSH 配置至安全状态..."
   systemctl stop ssh-rollback.timer 2>/dev/null || true
@@ -436,14 +440,20 @@ else
   exit 1
 fi
 
-# 6. [v3.0 P0-1/P1-2] Gate 2 通过后，收紧过渡期 AllowUsers 并可选清理旧 sudo 账户
+# 6. [v3.1] 先收紧过渡期 AllowUsers 并校验重载，确认无误后再清理回滚备份
 if [[ "$NEED_TIGHTEN_ALLOWUSERS" -eq 1 ]]; then
   info "=== 收紧过渡期 AllowUsers 为仅 ${ADMIN_USER} ==="
   sed -i -E "s/^AllowUsers .*/AllowUsers ${ADMIN_USER}/" /etc/ssh/sshd_config.d/00-hardening.conf
-  sshd -t
-  systemctl reload ssh
+  chmod 0644 /etc/ssh/sshd_config.d/00-hardening.conf
+  if ! (sshd -t && systemctl reload ssh); then
+    err "收紧 AllowUsers 后 sshd 校验或重载失败，立即回滚至备份状态！"
+    "$SSH_BACKUP_DIR/rollback.sh"
+    exit 1
+  fi
   ok "AllowUsers 已收紧为仅 ${ADMIN_USER} 并重载 sshd"
 fi
+rm -rf "$SSH_BACKUP_DIR"
+ok "SSH 配置已最终固化，临时回滚备份目录已清理"
 
 if [[ -n "$OTHER_SUDO_USERS" ]]; then
   mapfile -t LEGACY_USERS_ARR <<< "$OTHER_SUDO_USERS"

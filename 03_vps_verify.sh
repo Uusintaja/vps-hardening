@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 03_vps_verify.sh (v3.0 - 生产发布版)
+# 03_vps_verify.sh (v3.1.0 - 实机全链路优化版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - Phase 7 重启后 10 项持久化终审验收
 #
 # v3.0 说明：
@@ -12,6 +12,7 @@
 # 用法：sudo ./03_vps_verify.sh [--strict]
 # ==============================================================================
 set -Eeuo pipefail
+export SYSTEMD_PAGER=""
 
 STRICT_MODE=0
 [[ "${1:-}" == "--strict" ]] && STRICT_MODE=1
@@ -74,6 +75,10 @@ NOPASSWD_HITS="$(grep -rn "NOPASSWD" /etc/sudoers /etc/sudoers.d/ 2>/dev/null | 
 [[ -f /etc/sudoers.d/99-hardening ]] && pass "99-hardening 存在" || fail "缺少 /etc/sudoers.d/99-hardening"
 SUDO_PERM="$(stat -c '%a' /var/log/sudo.log 2>/dev/null || echo 'missing')"
 [[ "$SUDO_PERM" == "600" ]] && pass "/var/log/sudo.log 权限为 0600" || fail "/var/log/sudo.log 权限异常: ${SUDO_PERM}"
+LR_PERM="$(stat -c '%a' /etc/logrotate.d/sudo 2>/dev/null || echo 'missing')"
+[[ "$LR_PERM" == "644" || "$LR_PERM" == "600" ]] && pass "/etc/logrotate.d/sudo 权限安全 (${LR_PERM})" || fail "/etc/logrotate.d/sudo 权限异常（logrotate 将拒载）: ${LR_PERM}"
+SSHD_CONF_PERM="$(stat -c '%a' /etc/ssh/sshd_config.d/00-hardening.conf 2>/dev/null || echo 'missing')"
+[[ "$SSHD_CONF_PERM" == "644" || "$SSHD_CONF_PERM" == "600" ]] && pass "/etc/ssh/sshd_config.d/00-hardening.conf 权限安全 (${SSHD_CONF_PERM})" || fail "00-hardening.conf 权限异常: ${SSHD_CONF_PERM}"
 WHEEL_CNT="$(grep -Ec '^[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_wheel\.so' /etc/pam.d/su || true)"
 [[ "$WHEEL_CNT" -eq 1 ]] && pass "/etc/pam.d/su pam_wheel.so 仅 1 行生效" || fail "pam_wheel.so 生效行数异常: ${WHEEL_CNT}"
 

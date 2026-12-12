@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 02_vps_harden_stack.sh (v3.0 - 生产发布版)
+# 02_vps_harden_stack.sh (v3.1.0 - 实机全链路优化版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 2 (Phase 2 ~ Phase 6)
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -17,6 +17,8 @@
 #       chmod +x 02_vps_harden_stack.sh && sudo ./02_vps_harden_stack.sh
 # ==============================================================================
 set -Eeuo pipefail
+umask 022
+export SYSTEMD_PAGER=""
 
 # === 可配置 DoT 上游（美中 VPS 默认 Quad9 + Cloudflare，按需替换） ===
 DOT_UPSTREAMS=(
@@ -32,7 +34,31 @@ ok()    { printf "${GREEN}[OK]${NC} %s\n" "$*"; }
 warn()  { printf "${YELLOW}[WARN]${NC} %s\n" "$*"; }
 err()   { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; }
 
+DNS_TRANSITION_IN_PROGRESS=0
+RESOLVED_WAS_ACTIVE=0
+RESOLVED_WAS_ENABLED=0
+
+restore_resolved_if_needed() {
+  systemctl stop unbound 2>/dev/null || true
+  if [[ "${RESOLVED_WAS_ACTIVE:-0}" -eq 1 || "${RESOLVED_WAS_ENABLED:-0}" -eq 1 ]]; then
+    warn "Unbound 过渡期中断或预检未通过，正在自动恢复 systemd-resolved 以保持宿主机原有 DNS..."
+    systemctl unmask systemd-resolved 2>/dev/null || true
+    [[ "${RESOLVED_WAS_ENABLED:-0}" -eq 1 ]] && systemctl enable systemd-resolved 2>/dev/null || true
+    [[ "${RESOLVED_WAS_ACTIVE:-0}" -eq 1 ]] && systemctl start systemd-resolved 2>/dev/null || true
+  fi
+}
+
+cleanup_on_exit() {
+  local rc=$?
+  if [[ "${DNS_TRANSITION_IN_PROGRESS:-0}" -eq 1 ]]; then
+    restore_resolved_if_needed
+  fi
+  return "$rc"
+}
+
 trap 'err "脚本在第 ${LINENO} 行异常退出（命令: ${BASH_COMMAND}）。"' ERR
+trap 'warn "收到中断信号，正在执行安全清理..."; exit 130' INT TERM
+trap cleanup_on_exit EXIT
 
 pause_confirm() {
   local prompt="${1:-确认继续？}"
@@ -292,16 +318,7 @@ RESOLVED_WAS_ACTIVE=0
 RESOLVED_WAS_ENABLED=0
 systemctl is-active --quiet systemd-resolved 2>/dev/null && RESOLVED_WAS_ACTIVE=1
 systemctl is-enabled --quiet systemd-resolved 2>/dev/null && RESOLVED_WAS_ENABLED=1
-
-restore_resolved_if_needed() {
-  systemctl stop unbound 2>/dev/null || true
-  if [[ "${RESOLVED_WAS_ACTIVE:-0}" -eq 1 || "${RESOLVED_WAS_ENABLED:-0}" -eq 1 ]]; then
-    warn "Unbound 预检未通过，正在自动恢复 systemd-resolved 以保持宿主机原有 DNS..."
-    systemctl unmask systemd-resolved 2>/dev/null || true
-    [[ "${RESOLVED_WAS_ENABLED:-0}" -eq 1 ]] && systemctl enable systemd-resolved 2>/dev/null || true
-    [[ "${RESOLVED_WAS_ACTIVE:-0}" -eq 1 ]] && systemctl start systemd-resolved 2>/dev/null || true
-  fi
-}
+DNS_TRANSITION_IN_PROGRESS=1
 
 if [[ "$RESOLVED_WAS_ACTIVE" -eq 1 || "$RESOLVED_WAS_ENABLED" -eq 1 ]]; then
   systemctl disable --now systemd-resolved
@@ -364,33 +381,29 @@ EOF
 
 if ! unbound-checkconf; then
   err "unbound-checkconf 配置语法校验失败！"
-  restore_resolved_if_needed
   exit 1
 fi
 
 systemctl daemon-reload
 if ! (systemctl enable --now unbound && systemctl restart unbound); then
   err "Unbound 服务启动失败！"
-  restore_resolved_if_needed
   exit 1
 fi
 
 # [v3.0 P1-3] 锁定 /etc/resolv.conf 前，强制验证 DNSSEC AD 标志与 4 个关键域名
 info "正在通过本地 Unbound 预检 DNSSEC AD 标志与关键域名（example.com / deb.debian.org / download.docker.com / registry-1.docker.io）..."
-DIG_AD_CHECK="$(dig @127.0.0.1 example.com +dnssec +time=5 +tries=2 2>/dev/null || true)"
+DIG_AD_CHECK="$(dig @127.0.0.1 example.com +dnssec +time=5 +tries=3 2>/dev/null || true)"
 if ! grep -q 'flags:.* ad' <<< "$DIG_AD_CHECK"; then
   err "本地 Unbound 对 example.com 未返回 DNSSEC AD 标志（信任锚或上游 DNSSEC 链路异常）。"
   err "为防锁死系统，拒绝修改 /etc/resolv.conf！"
-  restore_resolved_if_needed
   exit 1
 fi
 
 for domain in example.com deb.debian.org download.docker.com registry-1.docker.io; do
-  DIG_RES="$(dig @127.0.0.1 "$domain" +dnssec +short +time=5 +tries=2 2>/dev/null || true)"
+  DIG_RES="$(dig @127.0.0.1 "$domain" +dnssec +short +time=5 +tries=3 2>/dev/null || true)"
   if [[ -z "$DIG_RES" ]]; then
     err "本地 Unbound 无法解析 ${domain}（可能是 DoT 853 被阻断或上游 DNSSEC/NSEC3 不完整）。"
     err "为防锁死系统，拒绝修改 /etc/resolv.conf！请检查 DOT_UPSTREAMS 后重试。"
-    restore_resolved_if_needed
     exit 1
   fi
 done
@@ -401,6 +414,7 @@ rm -f /etc/resolv.conf
 printf "nameserver 127.0.0.1\noptions edns0 trust-ad\n" > /etc/resolv.conf
 chmod 0644 /etc/resolv.conf
 chattr +i /etc/resolv.conf
+DNS_TRANSITION_IN_PROGRESS=0
 ok "Unbound 正常且 /etc/resolv.conf 已加不可变锁"
 
 info "=== Phase 4.2：配置多源 Chrony NTS（含双源 IPv6 NTS-KE 探测防失步） ==="
@@ -756,6 +770,9 @@ Wants=network-online.target docker.service
 OnFailure=notify-failure@%n.service
 [Service]
 Type=oneshot
+CacheDirectory=restic
+CacheDirectoryMode=0700
+Environment=XDG_CACHE_HOME=/var/cache/restic
 ExecStart=/usr/local/sbin/vps-backup.sh
 NoNewPrivileges=yes
 PrivateTmp=yes
@@ -780,6 +797,9 @@ Wants=network-online.target
 OnFailure=notify-failure@%n.service
 [Service]
 Type=oneshot
+CacheDirectory=restic
+CacheDirectoryMode=0700
+Environment=XDG_CACHE_HOME=/var/cache/restic
 EnvironmentFile=/etc/restic/env
 ExecStart=/usr/bin/restic check --read-data-subset=5%
 NoNewPrivileges=yes

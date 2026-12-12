@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 04_nas_backup_ops.sh (v3.0 - 生产发布版)
+# 04_nas_backup_ops.sh (v3.1.0 - 实机全链路优化版)
 # 本地 NAS 侧抗勒索备份闭环脚本（严格维护三端零知识模型）
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -152,7 +152,9 @@ cmd_prune() {
 
   prompt_restic_password
 
-  info "⓪ 先执行一次单向不可变新鲜拉取..."
+  info "⓪ 记录云端当前快照指纹并执行单向不可变新鲜拉取..."
+  local pre_prune_snaps post_prune_snaps
+  pre_prune_snaps="$(rclone lsf "${REMOTE_REPO}/snapshots" 2>/dev/null | sort || true)"
   rclone copy --immutable --checksum --fast-list --exclude '/locks/**' "$REMOTE_REPO" "$MIRROR"
 
   info "① 校验本地镜像健康..."
@@ -188,7 +190,14 @@ cmd_prune() {
   read -r -p "确认执行真实回推（--drive-use-trash=false，云端删除不可恢复）？[y/N]: " confirm_sync
   [[ "${confirm_sync,,}" == "y" || "${confirm_sync,,}" == "yes" ]] || { warn "已中止云端回推（本地镜像瘦身已完成）。"; exit 0; }
 
-  info "③-b 执行真实单向同步回 Google Drive（禁用回收站，排除 /locks/**）..."
+  info "③-b 回推前二次核验云端 snapshots/ 在瘦身窗口内无新写入（乐观并发防护）..."
+  post_prune_snaps="$(rclone lsf "${REMOTE_REPO}/snapshots" 2>/dev/null | sort || true)"
+  if [[ "$pre_prune_snaps" != "$post_prune_snaps" ]]; then
+    err "ALERT: 检测到云端 snapshots/ 在 prune 期间发生变化（疑似 VPS 新备份写入），已立即中止 rclone sync 以防误删新快照！"
+    err "请先等待 VPS 备份完成并重新执行 prune。"
+    exit 1
+  fi
+  info "③-c 执行真实单向同步回 Google Drive（禁用回收站，排除 /locks/**）..."
   rclone sync --drive-use-trash=false --fast-list --exclude '/locks/**' "$MIRROR" "$REMOTE_REPO"
 
   rclone size --json "$REMOTE_REPO" | jq -r '.bytes' > "$STATE_BYTES"

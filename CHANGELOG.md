@@ -1,5 +1,25 @@
 # Changelog — Debian 13 (Trixie) VPS 安全加固脚本套件
 
+## v3.1.0 (2026-12-13) — Stage A + B 实机验收后全链路优化版
+
+基于 v3.0.1 在 Debian 13.8 VM 完成 Stage A（PASS）与 Stage B（PASS with approved WARN）实机测试后的发现与残余风险收口：
+
+### `01_vps_bootstrap_ssh.sh`
+- **[实机 P1 修复] `umask 022` 与显式 `0644`**：脚本顶部强制 `umask 022` 与 `export SYSTEMD_PAGER=""`，并对 `/etc/logrotate.d/sudo` 及 `/etc/ssh/sshd_config.d/00-hardening.conf` 显式执行 `chmod 0644`，根治 root shell 继承 `umask 0002` 导致 `logrotate.service` 拒载报错退出（`status=1/FAILURE`）的问题。
+- **[防自锁闭环] 延迟删除 SSH 备份目录**：Gate 2 确认后先完成过渡期 `AllowUsers` 收紧、`sshd -t` 与 `systemctl reload ssh`（失败时自动调用 `rollback.sh` 回滚），确认成功后再删除 `/root/.ssh-hardening-backup`。
+
+### `02_vps_harden_stack.sh`
+- **[P0-2 彻底闭环] 事务化 `EXIT`/`INT`/`TERM` 回滚**：引入 `DNS_TRANSITION_IN_PROGRESS` 状态机与 `EXIT`/`INT`/`TERM` trap，无论 Phase 4.1 在任何位置因 `ERR`、`Ctrl-C` 或 `SIGTERM` 中断（只要 `/etc/resolv.conf` 尚未锁死），均自动停止 Unbound 并恢复 `systemd-resolved`。
+- **[实机 P2 修复] Restic 持久化缓存目录**：为 `restic-backup.service` 与 `restic-check.service` 增加 `CacheDirectory=restic`、`CacheDirectoryMode=0700` 与 `Environment=XDG_CACHE_HOME=/var/cache/restic`，消除 systemd 下 `unable to open cache` 警告并显著减少重复拉取云端索引的 API 消耗。
+- **[冷启动弹性] DoT 预检预算提升**：Phase 4.1 锁前 `dig` 预检由 `+time=5 +tries=2`（10s）提升至 `+time=5 +tries=3`（15s 上限；正常网络下仍 <1s 返回）。
+- 顶部统一设置 `umask 022` 与 `export SYSTEMD_PAGER=""`。
+
+### `03_vps_verify.sh`
+- 第 02 节新增 `/etc/logrotate.d/sudo` 与 `/etc/ssh/sshd_config.d/00-hardening.conf` 权限防回归校验（拒绝 group/world writable）；顶部设置 `export SYSTEMD_PAGER=""`。
+
+### `04_nas_backup_ops.sh`
+- **[P0-3 乐观并发防护]**：`cmd_prune` 在步 `⓪` 拉取前记录云端 `snapshots/` 清单，在步 `③-b` 执行破坏性 `rclone sync --drive-use-trash=false` 前再次比对；若窗口期内检测到 VPS 新写入快照，立即中止回推并报错，将跨主机竞态窗口从数分钟人工审核期压缩至约 1 秒（注：Google Drive 无原生分布式锁，仍建议避开 02:00 UTC 备份窗口）。
+
 ## v3.0.1 (2026-12-10 / BUILD_ID: v3.0.1-vm-test-03) — Stage A P0-1 修复版
 
 仅修改 `01_vps_bootstrap_ssh.sh`（`02`/`03`/`04`/`README.md`/`AGENT_RUNBOOK.md` 零改动、哈希保持不变）：
