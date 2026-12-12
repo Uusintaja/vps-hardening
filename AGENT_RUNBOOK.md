@@ -40,7 +40,7 @@
 
 出现以下任一情况，Agent **必须立即停止后续阶段**，保留现场日志并回报人类：
 - `01` 或 `02` 任一步骤触发 `ERR` trap 或回滚定时器被触发。
-- `02` Phase 4.1 预检提示 Unbound DNSSEC `AD` 失败或关键域名解析失败（脚本已自动恢复 `systemd-resolved`）。
+- `02` Phase 4.1 预检提示 Unbound DNSSEC `AD` 失败或关键域名解析失败（首次安装脚本会自动尝试恢复 `systemd-resolved`；已加固主机重跑会恢复原有 Unbound 配置并保持 `unbound` 运行；两种路径停机后均须核查 `systemctl is-active unbound` 与 `/etc/resolv.conf`）。
 - `reboot` 后超过 180 秒新管理员 SSH 仍无法连通（禁止盲目强行硬重启多次，立即通知人类通过带外 VNC 介入）。
 - `03_vps_verify.sh` 出现任意 `FAIL > 0`（或生产验收要求 `--strict` 时 `WARN > 0`）。
 

@@ -1,5 +1,23 @@
 # Changelog — Debian 13 (Trixie) VPS 安全加固脚本套件
 
+## v3.1.3 (2026-12-13) — 幂等性边界全收口版（R-4 / R-5 / O-1 / O-2 / M-4）
+
+`03_vps_verify.sh` 与 `04_nas_backup_ops.sh` 保持与 v3.1.1 / v3.1.2 逐字节一致；收口 v3.1.2 独立复核报告发现的全部 5 项代码与文档告警：
+
+### `02_vps_harden_stack.sh`
+- **[R-5 修复] 告警 Webhook 幂等保留 + 非空协议校验 + 自检失败回滚**：
+  - 检测到既有有效的 `/etc/alert-webhook.env` 时，提示是否保留现有配置（默认不回显 URL）；
+  - 重新录入时强制校验 `WEBHOOK_URL` 匹配 `^https?://[^[:space:]]+$`（拒绝空回车覆盖），先写临时文件再原子替换；
+  - 若新配置自检推送失败，自动恢复原有 `/etc/alert-webhook.env` 并清理临时备份，杜绝监控通道被意外清空。
+- **[R-4 修复] 无 `00-hardening.conf` 既有 Unbound 边界保护**：
+  - 引入 `UNBOUND_HAD_HARDENING_CONF` 标记；若宿主机原本运行手工配置的 Unbound（无 `00-hardening.conf`），失败回滚时自动删除本次新写入的坏 drop-in 再重启 `unbound`，并在重启仍失败时显式报错提示排查。
+- **[O-1 修复] 守卫区分用户取消（`exit 0`）与非交互 EOF（`exit 2`）**：新增 `confirm_guard()`，确保管道/CI 遇到 EOF 时返回非零 `2` 而非静默成功。
+- **[O-2 修复] Restic 仓库配置与初始化幂等**：已有 `/etc/restic/env` 时默认保留不覆盖；询问 `restic init` 前先用 `timeout 20 ... restic cat config` 探测远端仓库，已初始化则自动跳过。
+
+### `01_vps_bootstrap_ssh.sh` & `AGENT_RUNBOOK.md`
+- **[O-1 修复]** `01` 顶层重跑守卫同步改用 `confirm_guard()`，区分取消（`exit 0`）与 EOF（`exit 2`）。
+- **[M-4 修复]** 更新 `AGENT_RUNBOOK.md` 第 43 行停机条件描述，明确区分首次安装（恢复 `systemd-resolved`）与已加固主机重跑（保留 `unbound`）两条回滚路径。
+
 ## v3.1.2 (2026-12-13) — 重复运行幂等性加固版（R-3 修复与防误覆盖守卫）
 
 `03_vps_verify.sh`、`04_nas_backup_ops.sh` 与 `AGENT_RUNBOOK.md` 保持与 v3.1.1 逐字节一致；重点补齐已加固主机重复运行时的安全回滚与防误覆盖保护：

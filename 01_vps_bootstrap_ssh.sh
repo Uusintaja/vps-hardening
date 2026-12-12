@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 01_vps_bootstrap_ssh.sh (v3.1.2 - 幂等性加固版)
+# 01_vps_bootstrap_ssh.sh (v3.1.3 - 全链路幂等加固版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 1 (Phase 0 + Phase 1)
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -49,6 +49,20 @@ pause_confirm() {
   [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]
 }
 
+confirm_guard() {
+  local prompt="$1"
+  local rc=0
+  set +e
+  pause_confirm "$prompt"
+  rc=$?
+  set -e
+  if [[ "$rc" -eq 2 ]]; then
+    exit 2
+  elif [[ "$rc" -ne 0 ]]; then
+    exit 0
+  fi
+}
+
 require_enter() {
   local prompt="${1:-完成后按 Enter 继续...}"
   read -r -p "$prompt" _
@@ -86,7 +100,7 @@ fi
 if [[ -f /etc/ssh/sshd_config.d/00-hardening.conf ]]; then
   warn "检测到 /etc/ssh/sshd_config.d/00-hardening.conf 已存在，本主机似乎已执行过阶段 1 加固。"
   warn "重复运行将重新引导账户/SSH 配置并覆盖既有加固 drop-in。"
-  pause_confirm "确认仍要重复执行阶段 1 脚本？" || exit 0
+  confirm_guard "确认仍要重复执行阶段 1 脚本？"
 fi
 
 warn "防锁死铁律："

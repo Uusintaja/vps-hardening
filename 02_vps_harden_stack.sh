@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 02_vps_harden_stack.sh (v3.1.2 - 幂等性加固版)
+# 02_vps_harden_stack.sh (v3.1.3 - 全链路幂等加固版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 2 (Phase 2 ~ Phase 6)
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -40,17 +40,23 @@ RESOLV_CONF_LOCKED=0
 RESOLV_WAS_IMMUTABLE=0
 RESOLV_BACKUP="/run/resolv.conf.pre-hardening"
 UNBOUND_PREEXISTING=0
+UNBOUND_HAD_HARDENING_CONF=0
 UNBOUND_CONF_BACKUP="/run/unbound-00-hardening.conf.pre-hardening"
+WEBHOOK_ENV_BACKUP=""
 RESOLVED_WAS_ACTIVE=0
 RESOLVED_WAS_ENABLED=0
 
 restore_dns_if_needed() {
   if [[ "${UNBOUND_PREEXISTING:-0}" -eq 1 ]]; then
     warn "检测到宿主机原本已启用本地 Unbound，正在恢复原有 Unbound 配置并保持其运行..."
-    if [[ -f "$UNBOUND_CONF_BACKUP" ]]; then
+    if [[ "${UNBOUND_HAD_HARDENING_CONF:-0}" -eq 1 && -f "$UNBOUND_CONF_BACKUP" ]]; then
       cp -a "$UNBOUND_CONF_BACKUP" /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null || true
+    elif [[ "${UNBOUND_HAD_HARDENING_CONF:-0}" -eq 0 ]]; then
+      rm -f /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null || true
     fi
-    systemctl restart unbound 2>/dev/null || systemctl start unbound 2>/dev/null || true
+    if ! (systemctl restart unbound 2>/dev/null || systemctl start unbound 2>/dev/null); then
+      err "既有 Unbound 恢复启动失败，请立即人工检查 journalctl -u unbound 与 /etc/unbound/。"
+    fi
     return 0
   fi
   systemctl stop unbound 2>/dev/null || true
@@ -88,6 +94,7 @@ cleanup_on_exit() {
     fi
   fi
   rm -f "$RESOLV_BACKUP" "$UNBOUND_CONF_BACKUP" 2>/dev/null || true
+  [[ -n "${WEBHOOK_ENV_BACKUP:-}" ]] && rm -f "$WEBHOOK_ENV_BACKUP" 2>/dev/null || true
   return "$rc"
 }
 
@@ -115,6 +122,20 @@ pause_confirm() {
   [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]
 }
 
+confirm_guard() {
+  local prompt="$1"
+  local rc=0
+  set +e
+  pause_confirm "$prompt"
+  rc=$?
+  set -e
+  if [[ "$rc" -eq 2 ]]; then
+    exit 2
+  elif [[ "$rc" -ne 0 ]]; then
+    exit 0
+  fi
+}
+
 if [[ "${EUID}" -ne 0 ]]; then
   err "请通过 sudo 运行本脚本：sudo ./02_vps_harden_stack.sh"
   exit 1
@@ -124,10 +145,10 @@ if [[ -f /etc/nftables.conf ]]; then
   if grep -v '^[[:space:]]*#' /etc/nftables.conf 2>/dev/null | grep -Eq '(^|[^[:alnum:]_])(cn_ipv4|dport[[:space:]]+443)([^[:alnum:]_]|$)'; then
     warn "【高危冲突告警】检测到 /etc/nftables.conf 中已存在文档 2 规则标记（cn_ipv4 或 443 端口）！"
     warn "继续执行阶段 2 将覆盖 /etc/nftables.conf 并重新开放过渡期公网 22/TCP，破坏隐身管理平面。"
-    pause_confirm "确认你明确知晓风险并仍要继续覆盖？" || exit 0
+    confirm_guard "确认你明确知晓风险并仍要继续覆盖？"
   elif grep -q 'table inet host_fw' /etc/nftables.conf 2>/dev/null; then
     warn "检测到本主机已配置 table inet host_fw，似乎已执行过阶段 2 加固。"
-    pause_confirm "确认仍要重复执行阶段 2 脚本？" || exit 0
+    confirm_guard "确认仍要重复执行阶段 2 脚本？"
   fi
 fi
 
@@ -378,9 +399,11 @@ fi
 if [[ "$(lsattr -d /etc/resolv.conf 2>/dev/null | awk '{print $1}' || true)" == *i* ]]; then
   RESOLV_WAS_IMMUTABLE=1
 fi
+UNBOUND_HAD_HARDENING_CONF=0
 rm -f "$UNBOUND_CONF_BACKUP" 2>/dev/null || true
 if [[ -f /etc/unbound/unbound.conf.d/00-hardening.conf ]]; then
   cp -a /etc/unbound/unbound.conf.d/00-hardening.conf "$UNBOUND_CONF_BACKUP"
+  UNBOUND_HAD_HARDENING_CONF=1
 fi
 DNS_TRANSITION_IN_PROGRESS=1
 
@@ -683,26 +706,74 @@ systemctl restart systemd-journald
 # Phase 6.2：4 平台统一告警（含 P2-2 换行净化）、SSH 登录告警与 debsums
 # ==============================================================================
 info "=== Phase 6.2：配置统一离机告警与入侵检测 ==="
-while true; do
-  read -r -p "请选择告警平台 [ntfy / telegram / gotify / bark]: " WEBHOOK_MODE
-  case "$WEBHOOK_MODE" in
-    ntfy|telegram|gotify|bark) break ;;
-    *) warn "无效选项，请输入 ntfy、telegram、gotify 或 bark。" ;;
-  esac
-done
-
-read -r -s -p "请粘贴私有 Webhook URL（隐藏回显，按 Enter 确认）: " WEBHOOK_URL
-echo ""
-TELEGRAM_CHAT_ID=""
-if [[ "$WEBHOOK_MODE" == "telegram" ]]; then
-  read -r -p "请输入 TELEGRAM_CHAT_ID: " TELEGRAM_CHAT_ID
+KEEP_EXISTING_WEBHOOK=0
+WEBHOOK_ENV_BACKUP=""
+if [[ -s /etc/alert-webhook.env ]]; then
+  EXISTING_WEBHOOK_URL="$(bash -c 'source /etc/alert-webhook.env 2>/dev/null || true; printf "%s" "${WEBHOOK_URL:-}"' 2>/dev/null || true)"
+  if [[ -n "$EXISTING_WEBHOOK_URL" ]]; then
+    info "检测到已存在有效的 /etc/alert-webhook.env 配置（已隐藏 URL 内容）。"
+    set +e
+    pause_confirm "是否保留现有告警配置？（选 Y 保留，选 N 重新录入）"
+    keep_rc=$?
+    set -e
+    if [[ "$keep_rc" -eq 2 ]]; then
+      exit 2
+    elif [[ "$keep_rc" -eq 0 ]]; then
+      KEEP_EXISTING_WEBHOOK=1
+      ok "已保留现有 /etc/alert-webhook.env 配置。"
+    else
+      WEBHOOK_ENV_BACKUP="/run/alert-webhook.env.pre-hardening"
+      (umask 077; cp -a /etc/alert-webhook.env "$WEBHOOK_ENV_BACKUP")
+    fi
+  fi
 fi
 
-(
-  umask 077
-  printf 'WEBHOOK_MODE=%q\nWEBHOOK_URL=%q\nTELEGRAM_CHAT_ID=%q\n' \
-    "$WEBHOOK_MODE" "$WEBHOOK_URL" "$TELEGRAM_CHAT_ID" > /etc/alert-webhook.env
-)
+if [[ "$KEEP_EXISTING_WEBHOOK" -eq 0 ]]; then
+  while true; do
+    if ! read -r -p "请选择告警平台 [ntfy / telegram / gotify / bark]: " WEBHOOK_MODE; then
+      echo "" >&2
+      err "交互读取告警平台遇到 EOF，已中止。"
+      exit 2
+    fi
+    case "$WEBHOOK_MODE" in
+      ntfy|telegram|gotify|bark) break ;;
+      *) warn "无效选项，请输入 ntfy、telegram、gotify 或 bark。" ;;
+    esac
+  done
+
+  while true; do
+    if ! read -r -s -p "请粘贴私有 Webhook URL（隐藏回显，必须以 https:// 或 http:// 开头）: " WEBHOOK_URL; then
+      echo "" >&2
+      err "交互读取 Webhook URL 遇到 EOF，已中止。"
+      exit 2
+    fi
+    echo ""
+    if [[ "$WEBHOOK_URL" =~ ^https?://[^[:space:]]+$ ]]; then
+      break
+    fi
+    warn "Webhook URL 不能为空且必须以 https:// 或 http:// 开头（不含空格），请重新输入。"
+  done
+
+  TELEGRAM_CHAT_ID=""
+  if [[ "$WEBHOOK_MODE" == "telegram" ]]; then
+    while true; do
+      if ! read -r -p "请输入 TELEGRAM_CHAT_ID: " TELEGRAM_CHAT_ID; then
+        echo "" >&2
+        err "交互读取 TELEGRAM_CHAT_ID 遇到 EOF，已中止。"
+        exit 2
+      fi
+      [[ -n "$TELEGRAM_CHAT_ID" ]] && break
+      warn "TELEGRAM_CHAT_ID 不能为空，请重新输入。"
+    done
+  fi
+
+  (
+    umask 077
+    printf 'WEBHOOK_MODE=%q\nWEBHOOK_URL=%q\nTELEGRAM_CHAT_ID=%q\n' \
+      "$WEBHOOK_MODE" "$WEBHOOK_URL" "$TELEGRAM_CHAT_ID" > /etc/alert-webhook.env.tmp
+    mv -f /etc/alert-webhook.env.tmp /etc/alert-webhook.env
+  )
+fi
 
 cat <<'EOF' > /usr/local/sbin/vps-notify.sh
 #!/usr/bin/env bash
@@ -757,7 +828,20 @@ EOF
 chmod 0700 /usr/local/sbin/vps-notify.sh
 
 info "发送告警通道自检推送..."
-/usr/local/sbin/vps-notify.sh "VPS Self-Test on $(hostname)" "Alert pipeline verified at $(date -u +%FT%TZ)"
+if ! /usr/local/sbin/vps-notify.sh "VPS Self-Test on $(hostname)" "Alert pipeline verified at $(date -u +%FT%TZ)"; then
+  if [[ -n "$WEBHOOK_ENV_BACKUP" && -f "$WEBHOOK_ENV_BACKUP" ]]; then
+    warn "新 Webhook 自检推送失败，正在恢复原有 /etc/alert-webhook.env..."
+    (umask 077; cp -a "$WEBHOOK_ENV_BACKUP" /etc/alert-webhook.env)
+    rm -f "$WEBHOOK_ENV_BACKUP" 2>/dev/null || true
+    WEBHOOK_ENV_BACKUP=""
+  fi
+  err "告警通道自检推送失败，请检查网络连通性或 Webhook URL。"
+  exit 1
+fi
+if [[ -n "$WEBHOOK_ENV_BACKUP" ]]; then
+  rm -f "$WEBHOOK_ENV_BACKUP" 2>/dev/null || true
+  WEBHOOK_ENV_BACKUP=""
+fi
 pause_confirm "手机/客户端是否已实收到自检推送？" || warn "请稍后检查 /etc/alert-webhook.env 配置。"
 
 cat <<'EOF' > /etc/systemd/system/notify-failure@.service
@@ -887,14 +971,18 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
-(
-  umask 077
-  cat <<'EOF' > /etc/restic/env
+if [[ -f /etc/restic/env ]]; then
+  info "检测到 /etc/restic/env 已存在，保留现有仓库配置（如需更改请手工编辑）。"
+else
+  (
+    umask 077
+    cat <<'EOF' > /etc/restic/env
 RESTIC_REPOSITORY="rclone:gdrive_bak:vps-restic-repo"
 RESTIC_PASSWORD_FILE="/etc/restic/pass"
 RCLONE_CONFIG="/etc/restic/rclone.conf"
 EOF
-)
+  )
+fi
 
 if [[ ! -f /etc/restic/pass ]]; then
   if pause_confirm "立即生成 Restic 高熵主密码并写入 /etc/restic/pass？"; then
@@ -910,7 +998,9 @@ fi
 
 if [[ -f /etc/restic/rclone.conf ]]; then
   chown root:root /etc/restic/rclone.conf && chmod 0600 /etc/restic/rclone.conf
-  if pause_confirm "检测到 /etc/restic/rclone.conf，是否现在执行首次 restic init？"; then
+  if [[ -f /etc/restic/pass ]] && timeout 20 bash -c 'set -a && source /etc/restic/env && restic cat config' >/dev/null 2>&1; then
+    ok "检测到远端 Restic 仓库已初始化，跳过 restic init。"
+  elif pause_confirm "检测到 /etc/restic/rclone.conf，是否现在执行首次 restic init？"; then
     bash -c 'set -a && source /etc/restic/env && restic init'
     ok "Restic 远端仓库初始化成功"
   fi
