@@ -1,5 +1,27 @@
 # Changelog — Debian 13 (Trixie) VPS 安全加固脚本套件
 
+## v3.1.1 (2026-12-13) — v3.1.0 独立审查缺陷修复版（R-1 / R-2 / M-1 / M-3）
+
+`01_vps_bootstrap_ssh.sh` 保持与 v3.1.0 逐字节一致；定点修复 v3.1.0 静态与故障注入审查发现的 4 项问题：
+
+### `02_vps_harden_stack.sh`
+- **[R-1 修复] 消除 rewrite 后、加锁前中断导致 DNS 断开的条件性回归**：
+  - 改写 `/etc/resolv.conf` 前通过 `cp -a` 备份至 `/run/resolv.conf.pre-hardening`；
+  - 拆分为 `RESOLV_CONF_REWRITTEN` 与 `RESOLV_CONF_LOCKED` 状态机，并结合 `lsattr -d /etc/resolv.conf` 检查 `i` 属性：
+    - rewrite 前中断：停 Unbound、恢复 `systemd-resolved`，原 `resolv.conf` 不动；
+    - rewrite 后、加锁前中断或 `chattr +i` 失败：先恢复原 `resolv.conf` 备份，再恢复 `systemd-resolved` 并停 Unbound；
+    - `chattr +i` 已生效后中断：保留 Unbound 运行，绝不拆掉已生效的 DNS。
+
+### `04_nas_backup_ops.sh`
+- **[R-2 修复] 并发守卫升级为 fail-closed 并增加远端 `locks/` 活动备份检测**：
+  - 移除步 `⓪` 与步 `③-b` 中 `rclone lsf` 的 `|| true`，网络/认证异常直接中止（不再 fail-open）；
+  - 回推前强制检查 `${REMOTE_REPO}/locks` 为空（fail-closed），拦截 VPS 正在上传 data/index 但尚未写 snapshot 的 in-flight 备份；
+  - 交互提示明确建议生产 prune 前先暂停 VPS 侧 `restic-backup.timer` / `restic-check.timer`（注：Google Drive 无原生分布式锁，此优化大幅收窄窗口但仍需遵守运维窗口规范）。
+
+### `03_vps_verify.sh` & 文档
+- **[M-1 修复]** `/etc/logrotate.d/sudo` 与 `/etc/ssh/sshd_config.d/00-hardening.conf` 权限检查改为八进制位掩码断言 `(( (8#${PERM} & 8#022) == 0 ))`，合法的 `0640`/`0644`/`0600` 均通过，拒绝任何 group/other writable。
+- **[M-3 修复]** 更新 `AGENT_RUNBOOK.md` 与 `README.md` 版本号引用至 `v3.1.x` / `v3.1.1`。
+
 ## v3.1.0 (2026-12-13) — Stage A + B 实机验收后全链路优化版
 
 基于 v3.0.1 在 Debian 13.8 VM 完成 Stage A（PASS）与 Stage B（PASS with approved WARN）实机测试后的发现与残余风险收口：

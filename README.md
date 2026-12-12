@@ -1,6 +1,6 @@
-# Debian 13 (Trixie) 高敏私人 VPS 加固脚本套件 (v3.1.0)
+# Debian 13 (Trixie) 高敏私人 VPS 加固脚本套件 (v3.1.1)
 
-本压缩包为《01_debian13_docker_hardening_final.md》的配套生产执行脚本（v3.1.0），适用于全新交付的 **Debian 13 "Trixie" (x86_64)** KVM VPS（无外层云安全组，主机原生 `nftables` 为唯一防线）及本地 NAS 抗勒索备份节点。
+本压缩包为《01_debian13_docker_hardening_final.md》的配套生产执行脚本（v3.1.1），适用于全新交付的 **Debian 13 "Trixie" (x86_64)** KVM VPS（无外层云安全组，主机原生 `nftables` 为唯一防线）及本地 NAS 抗勒索备份节点。
 
 ## 文件清单
 

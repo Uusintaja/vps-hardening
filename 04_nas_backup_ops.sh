@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 04_nas_backup_ops.sh (v3.1.0 - 实机全链路优化版)
+# 04_nas_backup_ops.sh (v3.1.1 - R-1/R-2 审查修复版)
 # 本地 NAS 侧抗勒索备份闭环脚本（严格维护三端零知识模型）
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -146,15 +146,19 @@ cmd_prune() {
   preflight_deps prune
   acquire_lock
   check_backend_type
-  warn "请确认当前已避开 VPS 02:00 UTC 备份窗口，且接下来将从离线 Vaultwarden 交互输入一次 Restic 主密码。"
+  warn "请确认已避开 VPS 02:00 UTC 备份窗口（生产建议先暂停 VPS 侧 restic-backup.timer 与 restic-check.timer），且接下来将从离线 Vaultwarden 交互输入一次 Restic 主密码。"
   read -r -p "确认继续执行月度空间回收？[y/N]: " ans
   [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]] || exit 0
 
   prompt_restic_password
 
-  info "⓪ 记录云端当前快照指纹并执行单向不可变新鲜拉取..."
-  local pre_prune_snaps post_prune_snaps
-  pre_prune_snaps="$(rclone lsf "${REMOTE_REPO}/snapshots" 2>/dev/null | sort || true)"
+  info "⓪ 记录云端当前快照指纹（fail-closed）并执行单向不可变新鲜拉取..."
+  local pre_prune_raw pre_prune_snaps post_prune_raw post_prune_snaps remote_locks
+  if ! pre_prune_raw="$(rclone lsf "${REMOTE_REPO}/snapshots")"; then
+    err "ALERT: 无法读取云端 snapshots/ 目录（网络或认证异常），已中止 prune（fail-closed）！"
+    exit 1
+  fi
+  pre_prune_snaps="$(printf '%s\n' "$pre_prune_raw" | sort)"
   rclone copy --immutable --checksum --fast-list --exclude '/locks/**' "$REMOTE_REPO" "$MIRROR"
 
   info "① 校验本地镜像健康..."
@@ -190,8 +194,21 @@ cmd_prune() {
   read -r -p "确认执行真实回推（--drive-use-trash=false，云端删除不可恢复）？[y/N]: " confirm_sync
   [[ "${confirm_sync,,}" == "y" || "${confirm_sync,,}" == "yes" ]] || { warn "已中止云端回推（本地镜像瘦身已完成）。"; exit 0; }
 
-  info "③-b 回推前二次核验云端 snapshots/ 在瘦身窗口内无新写入（乐观并发防护）..."
-  post_prune_snaps="$(rclone lsf "${REMOTE_REPO}/snapshots" 2>/dev/null | sort || true)"
+  info "③-b 回推前二次核验云端 locks/ 为空且 snapshots/ 无变化（fail-closed 并发防护）..."
+  if ! remote_locks="$(rclone lsf "${REMOTE_REPO}/locks")"; then
+    err "ALERT: 无法读取云端 locks/ 目录（网络或认证异常），已立即中止 rclone sync（fail-closed）！"
+    exit 1
+  fi
+  if [[ -n "$remote_locks" ]]; then
+    err "ALERT: 检测到云端 locks/ 非空（疑似 VPS 正在执行 in-flight 备份），已立即中止 rclone sync 以防误删在途数据包！"
+    err "请先确认 VPS 无运行中的 restic 备份并清理过期锁后再重试。"
+    exit 1
+  fi
+  if ! post_prune_raw="$(rclone lsf "${REMOTE_REPO}/snapshots")"; then
+    err "ALERT: 回推前无法读取云端 snapshots/ 目录（网络或认证异常），已立即中止 rclone sync（fail-closed）！"
+    exit 1
+  fi
+  post_prune_snaps="$(printf '%s\n' "$post_prune_raw" | sort)"
   if [[ "$pre_prune_snaps" != "$post_prune_snaps" ]]; then
     err "ALERT: 检测到云端 snapshots/ 在 prune 期间发生变化（疑似 VPS 新备份写入），已立即中止 rclone sync 以防误删新快照！"
     err "请先等待 VPS 备份完成并重新执行 prune。"

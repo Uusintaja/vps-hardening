@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 02_vps_harden_stack.sh (v3.1.0 - 实机全链路优化版)
+# 02_vps_harden_stack.sh (v3.1.1 - R-1/R-2 审查修复版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 2 (Phase 2 ~ Phase 6)
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -35,6 +35,9 @@ warn()  { printf "${YELLOW}[WARN]${NC} %s\n" "$*"; }
 err()   { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; }
 
 DNS_TRANSITION_IN_PROGRESS=0
+RESOLV_CONF_REWRITTEN=0
+RESOLV_CONF_LOCKED=0
+RESOLV_BACKUP="/run/resolv.conf.pre-hardening"
 RESOLVED_WAS_ACTIVE=0
 RESOLVED_WAS_ENABLED=0
 
@@ -51,7 +54,28 @@ restore_resolved_if_needed() {
 cleanup_on_exit() {
   local rc=$?
   if [[ "${DNS_TRANSITION_IN_PROGRESS:-0}" -eq 1 ]]; then
-    restore_resolved_if_needed
+    local lsattr_cur=""
+    lsattr_cur="$(lsattr -d /etc/resolv.conf 2>/dev/null | awk '{print $1}' || true)"
+    if [[ "${RESOLV_CONF_LOCKED:-0}" -eq 1 ]] || { [[ "${RESOLV_CONF_REWRITTEN:-0}" -eq 1 ]] && [[ "$lsattr_cur" == *i* ]]; }; then
+      # /etc/resolv.conf 已切至 Unbound 且不可变锁已生效，保留 Unbound 运行避免断 DNS
+      rm -f "$RESOLV_BACKUP" 2>/dev/null || true
+    elif [[ "${RESOLV_CONF_REWRITTEN:-0}" -eq 1 ]]; then
+      chattr -i /etc/resolv.conf 2>/dev/null || true
+      if [[ -e "$RESOLV_BACKUP" || -L "$RESOLV_BACKUP" ]]; then
+        warn "检测到在重写 /etc/resolv.conf 后中断，正在恢复原始 /etc/resolv.conf..."
+        rm -f /etc/resolv.conf 2>/dev/null || true
+        cp -a "$RESOLV_BACKUP" /etc/resolv.conf 2>/dev/null || true
+        rm -f "$RESOLV_BACKUP" 2>/dev/null || true
+        restore_resolved_if_needed
+      else
+        warn "未找到原始 /etc/resolv.conf 备份，保持 Unbound 运行以维持 DNS 可用。"
+      fi
+    else
+      rm -f "$RESOLV_BACKUP" 2>/dev/null || true
+      restore_resolved_if_needed
+    fi
+  else
+    rm -f "$RESOLV_BACKUP" 2>/dev/null || true
   fi
   return "$rc"
 }
@@ -409,12 +433,19 @@ for domain in example.com deb.debian.org download.docker.com registry-1.docker.i
 done
 ok "DNSSEC AD 校验与关键域名预检全部通过"
 
+rm -f "$RESOLV_BACKUP" 2>/dev/null || true
+if [[ -e /etc/resolv.conf || -L /etc/resolv.conf ]]; then
+  cp -a /etc/resolv.conf "$RESOLV_BACKUP"
+fi
 chattr -i /etc/resolv.conf 2>/dev/null || true
+RESOLV_CONF_REWRITTEN=1
 rm -f /etc/resolv.conf
 printf "nameserver 127.0.0.1\noptions edns0 trust-ad\n" > /etc/resolv.conf
 chmod 0644 /etc/resolv.conf
 chattr +i /etc/resolv.conf
+RESOLV_CONF_LOCKED=1
 DNS_TRANSITION_IN_PROGRESS=0
+rm -f "$RESOLV_BACKUP" 2>/dev/null || true
 ok "Unbound 正常且 /etc/resolv.conf 已加不可变锁"
 
 info "=== Phase 4.2：配置多源 Chrony NTS（含双源 IPv6 NTS-KE 探测防失步） ==="
