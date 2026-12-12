@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 02_vps_harden_stack.sh (v3.1.1 - R-1/R-2 审查修复版)
+# 02_vps_harden_stack.sh (v3.1.2 - 幂等性加固版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 2 (Phase 2 ~ Phase 6)
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -37,11 +37,22 @@ err()   { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; }
 DNS_TRANSITION_IN_PROGRESS=0
 RESOLV_CONF_REWRITTEN=0
 RESOLV_CONF_LOCKED=0
+RESOLV_WAS_IMMUTABLE=0
 RESOLV_BACKUP="/run/resolv.conf.pre-hardening"
+UNBOUND_PREEXISTING=0
+UNBOUND_CONF_BACKUP="/run/unbound-00-hardening.conf.pre-hardening"
 RESOLVED_WAS_ACTIVE=0
 RESOLVED_WAS_ENABLED=0
 
-restore_resolved_if_needed() {
+restore_dns_if_needed() {
+  if [[ "${UNBOUND_PREEXISTING:-0}" -eq 1 ]]; then
+    warn "检测到宿主机原本已启用本地 Unbound，正在恢复原有 Unbound 配置并保持其运行..."
+    if [[ -f "$UNBOUND_CONF_BACKUP" ]]; then
+      cp -a "$UNBOUND_CONF_BACKUP" /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null || true
+    fi
+    systemctl restart unbound 2>/dev/null || systemctl start unbound 2>/dev/null || true
+    return 0
+  fi
   systemctl stop unbound 2>/dev/null || true
   if [[ "${RESOLVED_WAS_ACTIVE:-0}" -eq 1 || "${RESOLVED_WAS_ENABLED:-0}" -eq 1 ]]; then
     warn "Unbound 过渡期中断或预检未通过，正在自动恢复 systemd-resolved 以保持宿主机原有 DNS..."
@@ -58,25 +69,25 @@ cleanup_on_exit() {
     lsattr_cur="$(lsattr -d /etc/resolv.conf 2>/dev/null | awk '{print $1}' || true)"
     if [[ "${RESOLV_CONF_LOCKED:-0}" -eq 1 ]] || { [[ "${RESOLV_CONF_REWRITTEN:-0}" -eq 1 ]] && [[ "$lsattr_cur" == *i* ]]; }; then
       # /etc/resolv.conf 已切至 Unbound 且不可变锁已生效，保留 Unbound 运行避免断 DNS
-      rm -f "$RESOLV_BACKUP" 2>/dev/null || true
+      :
     elif [[ "${RESOLV_CONF_REWRITTEN:-0}" -eq 1 ]]; then
       chattr -i /etc/resolv.conf 2>/dev/null || true
       if [[ -e "$RESOLV_BACKUP" || -L "$RESOLV_BACKUP" ]]; then
         warn "检测到在重写 /etc/resolv.conf 后中断，正在恢复原始 /etc/resolv.conf..."
         rm -f /etc/resolv.conf 2>/dev/null || true
         cp -a "$RESOLV_BACKUP" /etc/resolv.conf 2>/dev/null || true
-        rm -f "$RESOLV_BACKUP" 2>/dev/null || true
-        restore_resolved_if_needed
+        if [[ "${RESOLV_WAS_IMMUTABLE:-0}" -eq 1 ]]; then
+          chattr +i /etc/resolv.conf 2>/dev/null || true
+        fi
+        restore_dns_if_needed
       else
         warn "未找到原始 /etc/resolv.conf 备份，保持 Unbound 运行以维持 DNS 可用。"
       fi
     else
-      rm -f "$RESOLV_BACKUP" 2>/dev/null || true
-      restore_resolved_if_needed
+      restore_dns_if_needed
     fi
-  else
-    rm -f "$RESOLV_BACKUP" 2>/dev/null || true
   fi
+  rm -f "$RESOLV_BACKUP" "$UNBOUND_CONF_BACKUP" 2>/dev/null || true
   return "$rc"
 }
 
@@ -95,7 +106,11 @@ pause_confirm() {
       return 1
     fi
   else
-    read -r -p "${prompt} [y/N]: " ans
+    if ! read -r -p "${prompt} [y/N]: " ans; then
+      echo "" >&2
+      err "交互确认读取失败（stdin 遇到 EOF 或非交互终端）：${prompt}"
+      return 2
+    fi
   fi
   [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]
 }
@@ -103,6 +118,17 @@ pause_confirm() {
 if [[ "${EUID}" -ne 0 ]]; then
   err "请通过 sudo 运行本脚本：sudo ./02_vps_harden_stack.sh"
   exit 1
+fi
+
+if [[ -f /etc/nftables.conf ]]; then
+  if grep -v '^[[:space:]]*#' /etc/nftables.conf 2>/dev/null | grep -Eq '(^|[^[:alnum:]_])(cn_ipv4|dport[[:space:]]+443)([^[:alnum:]_]|$)'; then
+    warn "【高危冲突告警】检测到 /etc/nftables.conf 中已存在文档 2 规则标记（cn_ipv4 或 443 端口）！"
+    warn "继续执行阶段 2 将覆盖 /etc/nftables.conf 并重新开放过渡期公网 22/TCP，破坏隐身管理平面。"
+    pause_confirm "确认你明确知晓风险并仍要继续覆盖？" || exit 0
+  elif grep -q 'table inet host_fw' /etc/nftables.conf 2>/dev/null; then
+    warn "检测到本主机已配置 table inet host_fw，似乎已执行过阶段 2 加固。"
+    pause_confirm "确认仍要重复执行阶段 2 脚本？" || exit 0
+  fi
 fi
 
 # ==============================================================================
@@ -330,7 +356,8 @@ while IFS= read -r dev; do
   fi
 done < <(swapon --show=NAME --noheadings | grep -v '^/dev/zram' || true)
 
-sed -i.bak -E '/^[[:space:]]*[^#].*[[:space:]]+swap[[:space:]]+/s/^/# /' /etc/fstab
+[[ -f /etc/fstab.bak ]] || cp -a /etc/fstab /etc/fstab.bak
+sed -i -E '/^[[:space:]]*[^#].*[[:space:]]+swap[[:space:]]+/s/^/# /' /etc/fstab
 swapon --show
 ok "KSPP 与纯内存 zram 配置完成"
 
@@ -340,8 +367,21 @@ ok "KSPP 与纯内存 zram 配置完成"
 info "=== Phase 4.1：配置本地 Unbound (DoT + DNSSEC) ==="
 RESOLVED_WAS_ACTIVE=0
 RESOLVED_WAS_ENABLED=0
+UNBOUND_PREEXISTING=0
+RESOLV_WAS_IMMUTABLE=0
 systemctl is-active --quiet systemd-resolved 2>/dev/null && RESOLVED_WAS_ACTIVE=1
 systemctl is-enabled --quiet systemd-resolved 2>/dev/null && RESOLVED_WAS_ENABLED=1
+if systemctl is-active --quiet unbound 2>/dev/null &&    grep -Eq '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.1([[:space:]]|$)' /etc/resolv.conf 2>/dev/null; then
+  UNBOUND_PREEXISTING=1
+  info "检测到本主机已处于本地 Unbound DNS 模式，将在过渡期保留回滚保护。"
+fi
+if [[ "$(lsattr -d /etc/resolv.conf 2>/dev/null | awk '{print $1}' || true)" == *i* ]]; then
+  RESOLV_WAS_IMMUTABLE=1
+fi
+rm -f "$UNBOUND_CONF_BACKUP" 2>/dev/null || true
+if [[ -f /etc/unbound/unbound.conf.d/00-hardening.conf ]]; then
+  cp -a /etc/unbound/unbound.conf.d/00-hardening.conf "$UNBOUND_CONF_BACKUP"
+fi
 DNS_TRANSITION_IN_PROGRESS=1
 
 if [[ "$RESOLVED_WAS_ACTIVE" -eq 1 || "$RESOLVED_WAS_ENABLED" -eq 1 ]]; then
@@ -437,15 +477,15 @@ rm -f "$RESOLV_BACKUP" 2>/dev/null || true
 if [[ -e /etc/resolv.conf || -L /etc/resolv.conf ]]; then
   cp -a /etc/resolv.conf "$RESOLV_BACKUP"
 fi
-chattr -i /etc/resolv.conf 2>/dev/null || true
 RESOLV_CONF_REWRITTEN=1
+chattr -i /etc/resolv.conf 2>/dev/null || true
 rm -f /etc/resolv.conf
 printf "nameserver 127.0.0.1\noptions edns0 trust-ad\n" > /etc/resolv.conf
 chmod 0644 /etc/resolv.conf
 chattr +i /etc/resolv.conf
 RESOLV_CONF_LOCKED=1
 DNS_TRANSITION_IN_PROGRESS=0
-rm -f "$RESOLV_BACKUP" 2>/dev/null || true
+rm -f "$RESOLV_BACKUP" "$UNBOUND_CONF_BACKUP" 2>/dev/null || true
 ok "Unbound 正常且 /etc/resolv.conf 已加不可变锁"
 
 info "=== Phase 4.2：配置多源 Chrony NTS（含双源 IPv6 NTS-KE 探测防失步） ==="

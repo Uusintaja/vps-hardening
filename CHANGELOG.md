@@ -1,5 +1,20 @@
 # Changelog — Debian 13 (Trixie) VPS 安全加固脚本套件
 
+## v3.1.2 (2026-12-13) — 重复运行幂等性加固版（R-3 修复与防误覆盖守卫）
+
+`03_vps_verify.sh`、`04_nas_backup_ops.sh` 与 `AGENT_RUNBOOK.md` 保持与 v3.1.1 逐字节一致；重点补齐已加固主机重复运行时的安全回滚与防误覆盖保护：
+
+### `02_vps_harden_stack.sh`
+- **[R-3 修复] 已加固主机重跑 Phase 4.1 的 DNS 自保**：
+  - 进入 Phase 4.1 前自动识别 `UNBOUND_PREEXISTING=1`（`unbound` 处于 active 且 `/etc/resolv.conf` 已指向 `127.0.0.1`）与 `RESOLV_WAS_IMMUTABLE=1`（原文件带 `+i` 属性），并备份既有 `/etc/unbound/unbound.conf.d/00-hardening.conf` 至 `/run/unbound-00-hardening.conf.pre-hardening`；
+  - 若重跑期间在加锁前任意窗口失败或收到 `INT`/`TERM`，`cleanup_on_exit` 绝不停止既有 Unbound，而是恢复原 `00-hardening.conf`、重启/保持 `unbound` 运行，并恢复 `/etc/resolv.conf` 及原 `+i` 不可变锁；
+  - 新机首次安装（`UNBOUND_PREEXISTING=0`）仍完整保留 v3.1.1 的 R-1 回退语义（停 Unbound、恢复 `systemd-resolved` 与原 `resolv.conf`）。
+- **[幂等性] 保留原始 `/etc/fstab.bak`**：Phase 3 改为 `[[ -f /etc/fstab.bak ]] || cp -a /etc/fstab /etc/fstab.bak` 后再原地 `sed -i`，避免重复执行用已注释 Swap 的 `/etc/fstab` 覆盖出厂原始备份。
+- **[防误覆盖守卫] 顶层重跑与文档 2 冲突检测**：启动时若检测到 `/etc/nftables.conf` 含文档 2 规则标记（`cn_ipv4` 或 `dport 443`）则触发高危冲突二次确认（防止重跑阶段 2 意外重新开放公网 `22/TCP`）；若仅检测到 `table inet host_fw` 则提示已加固主机重跑确认；同时补齐 `pause_confirm` 非交互 EOF 显式报错返回 `2`。
+
+### `01_vps_bootstrap_ssh.sh`
+- **[防误覆盖守卫]** 启动时若检测到 `/etc/ssh/sshd_config.d/00-hardening.conf` 已存在，输出重复运行提示并要求交互确认后方可继续。
+
 ## v3.1.1 (2026-12-13) — v3.1.0 独立审查缺陷修复版（R-1 / R-2 / M-1 / M-3）
 
 `01_vps_bootstrap_ssh.sh` 保持与 v3.1.0 逐字节一致；定点修复 v3.1.0 静态与故障注入审查发现的 4 项问题：

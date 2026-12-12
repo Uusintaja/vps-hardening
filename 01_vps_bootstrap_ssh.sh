@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 01_vps_bootstrap_ssh.sh (v3.1.0 - 实机全链路优化版)
+# 01_vps_bootstrap_ssh.sh (v3.1.2 - 幂等性加固版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 1 (Phase 0 + Phase 1)
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -81,6 +81,12 @@ if [[ -r /etc/os-release ]]; then
     warn "当前系统代号为 ${VERSION_CODENAME:-unknown}，并非 Debian 13 (trixie)。"
     pause_confirm "确认仍要继续？" || exit 1
   fi
+fi
+
+if [[ -f /etc/ssh/sshd_config.d/00-hardening.conf ]]; then
+  warn "检测到 /etc/ssh/sshd_config.d/00-hardening.conf 已存在，本主机似乎已执行过阶段 1 加固。"
+  warn "重复运行将重新引导账户/SSH 配置并覆盖既有加固 drop-in。"
+  pause_confirm "确认仍要重复执行阶段 1 脚本？" || exit 0
 fi
 
 warn "防锁死铁律："
