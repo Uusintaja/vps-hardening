@@ -1,5 +1,24 @@
 # Changelog — Debian 13 (Trixie) VPS 安全加固脚本套件
 
+## v3.2.0 (2026-12-14) — Stage A/B 手动实机测试问题全收口版（A1–A12 / B1 / D7）
+
+`03_vps_verify.sh`、`04_nas_backup_ops.sh` 与 `AGENT_RUNBOOK.md` 保持与 v3.1.4 逐字节一致；基于 Stage A（PASS）与 Stage B 三轮手动实机测试报告收口全部核心脚本阻塞项：
+
+### `02_vps_harden_stack.sh`
+- **[A1 + A12 修复 / P0] 根治 `timeout` 破坏 `script` PTY 导致 `read` 报 `EIO`**：封装 `safe_timeout()`（`timeout --foreground "$@" </dev/null`），全面替换 Phase 4.2（IPv6 NTS-KE 探测）与 Phase 6.3（`restic cat config` 探测）中的 `timeout` 调用，消除 `script` 伪终端下后续 `pause_confirm` 触发 `Input/output error` 的阻塞缺陷。
+- **[A2 + A10 修复 / P0] 移除明文密码生成打印路径 + Phase 2 前 `preflight()`**：彻底移除脚本内生成并 `cat /etc/restic/pass` 的代码路径（防止主密码落入 `script` 日志）；在进入 Phase 2 前集中校验 `/etc/restic/pass`（存在、普通文件、非空、`0600`、`root:root`）、根分区可用空间（≥ 1536 MiB）以及 `deb.debian.org`/`security.debian.org`/`download.docker.com` 连通性，不满足即 fail-fast 并给出预置指引。
+- **[A3 + A4 + A8 修复 / P0] 状态文件守卫 + `--resume` 断点续跑 + Gate 3 磁盘同步**：
+  - 引入 `/var/lib/vps-hardening/stage2.state` 记录运行状态与最后 Phase，取代单纯以 `table inet host_fw` 判重；
+  - Gate 3 超时/中止时自动将 `/etc/nftables.rollback.conf` 同步回 `/etc/nftables.conf` 并标记 `ABORTED_GATE3`，下次重试不再误触发重复执行禁止提示；
+  - Gate 3 通过后若因网络等外部原因中止，支持直接重跑或 `--resume` 跳过已固化的 Phase 2 续跑后续幂等 Phase。
+- **[A6 + A7 + A9 + D7 修复 / P1] 单实例锁、APT 有限重试与脱敏失败快照**：
+  - 增加 `/run/vps-harden-02.lock` `flock -n` 并发锁，防止粘贴失误重复启动；
+  - 封装 `apt_retry()`（`Acquire::Retries=3` + 3 次指数退避重试）与 Docker GPG `curl --retry 3`，抵御代理瞬时 502；
+  - 异常退出时自动生成脱敏诊断文件 `/run/vps-harden-02-failure.txt` 并稳定输出 `02_RC=<rc>`；设置 `DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a` 减少日志噪音。
+
+### `01_vps_bootstrap_ssh.sh`
+- **[B1 + D7 修复 / P1]** 新增 `EXIT` trap 自动打印 `01_RC=<rc>`，消除 `01.log` 缺失退出码标记的问题；顶部设置 `DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a`。
+
 ## v3.1.4 (2026-12-13) — 事务回滚全收口版（R5-INTERRUPT / R5-EXISTING-VALID / NFT-COMMENT / O2-EOF / R4-BACKUP-MISSING）
 
 `01_vps_bootstrap_ssh.sh`、`03_vps_verify.sh`、`04_nas_backup_ops.sh` 与 `AGENT_RUNBOOK.md` 保持与 v3.1.3 逐字节一致；收口 v3.1.3 独立复核报告发现的 1 项 P3 与 4 项 P4 代码边界：

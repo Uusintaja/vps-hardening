@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 02_vps_harden_stack.sh (v3.1.4 - 事务回滚全收口版)
+# 02_vps_harden_stack.sh (v3.2.0 - 实机全链路增强版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 2 (Phase 2 ~ Phase 6)
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -19,6 +19,23 @@
 set -Eeuo pipefail
 umask 022
 export SYSTEMD_PAGER=""
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
+
+RESUME_MODE=0
+for arg in "$@"; do
+  case "$arg" in
+    --resume) RESUME_MODE=1 ;;
+    -h|--help)
+      echo "用法: sudo ./02_vps_harden_stack.sh [--resume]"
+      exit 0
+      ;;
+    *)
+      echo "[ERROR] 未知参数: $arg（仅支持 --resume / --help）" >&2
+      exit 2
+      ;;
+  esac
+done
 
 # === 可配置 DoT 上游（美中 VPS 默认 Quad9 + Cloudflare，按需替换） ===
 DOT_UPSTREAMS=(
@@ -46,6 +63,72 @@ WEBHOOK_ENV_BACKUP=""
 WEBHOOK_ENV_PENDING_COMMIT=0
 RESOLVED_WAS_ACTIVE=0
 RESOLVED_WAS_ENABLED=0
+STATE_DIR="/var/lib/vps-hardening"
+STATE_FILE="${STATE_DIR}/stage2.state"
+LOCK_FILE="/run/vps-harden-02.lock"
+FAILURE_REPORT="/run/vps-harden-02-failure.txt"
+CURRENT_PHASE="init"
+STAGE2_STATE_ACTIVE=0
+GATE3_PASSED_FLAG=0
+
+safe_timeout() {
+  timeout --foreground "$@" </dev/null
+}
+
+write_stage2_state() {
+  local st="$1"
+  local phase="${2:-$CURRENT_PHASE}"
+  local g3="${3:-$GATE3_PASSED_FLAG}"
+  install -d -m 0700 "$STATE_DIR" 2>/dev/null || true
+  (
+    umask 077
+    printf 'STATE=%q
+LAST_PHASE=%q
+GATE3_PASSED=%q
+UPDATED_UTC=%q
+'       "$st" "$phase" "$g3" "$(date -u +%FT%TZ)" > "${STATE_FILE}.tmp"
+    mv -f "${STATE_FILE}.tmp" "$STATE_FILE"
+  ) 2>/dev/null || true
+}
+
+apt_retry() {
+  local attempt max_attempts=3 delay=5 rc=0
+  for (( attempt=1; attempt<=max_attempts; attempt++ )); do
+    set +e
+    apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 "$@"
+    rc=$?
+    set -e
+    if [[ "$rc" -eq 0 ]]; then
+      return 0
+    fi
+    if (( attempt < max_attempts )); then
+      warn "apt-get $* 第 ${attempt}/${max_attempts} 次失败（rc=${rc}），${delay}s 后自动重试..."
+      sleep "$delay"
+      delay=$(( delay * 2 ))
+    fi
+  done
+  err "apt-get $* 连续 ${max_attempts} 次失败（最后 rc=${rc}）。"
+  return "$rc"
+}
+
+write_failure_snapshot() {
+  local rc="$1"
+  (
+    umask 077
+    {
+      echo "UTC=$(date -u +%FT%TZ)"
+      echo "02_RC=${rc}"
+      echo "LAST_PHASE=${CURRENT_PHASE}"
+      echo "GATE3_PASSED=${GATE3_PASSED_FLAG}"
+      for svc in nftables unbound chrony docker; do
+        printf "SVC_%s=%s
+" "$svc" "$(systemctl is-active "$svc" 2>/dev/null || echo inactive)"
+      done
+      echo "RESOLV_HEAD:"
+      head -n 3 /etc/resolv.conf 2>/dev/null || echo "(unreadable)"
+    } > "$FAILURE_REPORT"
+  ) 2>/dev/null || true
+}
 
 restore_dns_if_needed() {
   if [[ "${UNBOUND_PREEXISTING:-0}" -eq 1 ]]; then
@@ -103,6 +186,14 @@ cleanup_on_exit() {
   fi
   rm -f /etc/alert-webhook.env.tmp "$RESOLV_BACKUP" "$UNBOUND_CONF_BACKUP" 2>/dev/null || true
   [[ -n "${WEBHOOK_ENV_BACKUP:-}" ]] && rm -f "$WEBHOOK_ENV_BACKUP" 2>/dev/null || true
+  if [[ "$rc" -ne 0 && "${STAGE2_STATE_ACTIVE:-0}" -eq 1 ]]; then
+    if [[ "$CURRENT_PHASE" != "aborted_gate3" ]]; then
+      write_stage2_state "ABORTED" "$CURRENT_PHASE" "$GATE3_PASSED_FLAG"
+    fi
+    write_failure_snapshot "$rc"
+    warn "已保存脱敏失败现场快照至 ${FAILURE_REPORT}"
+  fi
+  echo "02_RC=${rc}"
   return "$rc"
 }
 
@@ -149,20 +240,127 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-if [[ -f /etc/nftables.conf ]]; then
-  if grep -v '^[[:space:]]*#' /etc/nftables.conf 2>/dev/null | grep -Eq '(^|[^[:alnum:]_])(cn_ipv4|dport[[:space:]]+443)([^[:alnum:]_]|$)'; then
-    warn "【高危冲突告警】检测到 /etc/nftables.conf 中已存在文档 2 规则标记（cn_ipv4 或 443 端口）！"
-    warn "继续执行阶段 2 将覆盖 /etc/nftables.conf 并重新开放过渡期公网 22/TCP，破坏隐身管理平面。"
-    confirm_guard "确认你明确知晓风险并仍要继续覆盖？"
-  elif grep -v '^[[:space:]]*#' /etc/nftables.conf 2>/dev/null | grep -q 'table inet host_fw'; then
-    warn "检测到本主机已配置 table inet host_fw，似乎已执行过阶段 2 加固。"
-    confirm_guard "确认仍要重复执行阶段 2 脚本？"
-  fi
+# [v3.2.0 A6] 单实例并发锁，防止粘贴失误或重复并发启动
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+  err "检测到另一个 02_vps_harden_stack.sh 实例正在运行（锁文件: ${LOCK_FILE}），已拒绝重复启动。"
+  exit 1
 fi
+
+# [v3.2.0 A4] 状态机驱动的重复执行守卫（先拦截文档 2，再区分已完成与上次中止）
+SKIP_PHASE2_GATE3=0
+PREV_STATE=""
+PREV_LAST_PHASE=""
+PREV_GATE3_PASSED=0
+if [[ -f "$STATE_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$STATE_FILE" 2>/dev/null || true
+  PREV_STATE="${STATE:-}"
+  PREV_LAST_PHASE="${LAST_PHASE:-}"
+  PREV_GATE3_PASSED="${GATE3_PASSED:-0}"
+fi
+
+if [[ -f /etc/nftables.conf ]] && grep -v '^[[:space:]]*#' /etc/nftables.conf 2>/dev/null | grep -Eq '(^|[^[:alnum:]_])(cn_ipv4|dport[[:space:]]+443)([^[:alnum:]_]|$)'; then
+  warn "【高危冲突告警】检测到 /etc/nftables.conf 中已存在文档 2 规则标记（cn_ipv4 或 443 端口）！"
+  warn "继续执行阶段 2 将覆盖 /etc/nftables.conf 并重新开放过渡期公网 22/TCP，破坏隐身管理平面。"
+  confirm_guard "确认你明确知晓风险并仍要继续覆盖？"
+elif [[ "$PREV_STATE" == "COMPLETED" ]]; then
+  warn "检测到本主机已完成阶段 2 加固（状态文件: ${STATE_FILE}）。"
+  confirm_guard "确认仍要重复执行阶段 2 脚本？"
+elif [[ "$PREV_STATE" == "ABORTED_GATE3" ]]; then
+  info "检测到上次阶段 2 在 Gate 3 超时/中止，将直接重新执行 Phase 2（无需重复执行确认）。"
+elif [[ "$PREV_STATE" == "ABORTED" || "$PREV_STATE" == "IN_PROGRESS" ]]; then
+  info "检测到上次阶段 2 在 ${PREV_LAST_PHASE:-unknown} 中止（状态: ${PREV_STATE}）。"
+  if [[ "$PREV_GATE3_PASSED" -eq 1 ]] && systemctl is-active --quiet nftables 2>/dev/null && systemctl is-enabled --quiet nftables 2>/dev/null; then
+    if [[ "$RESUME_MODE" -eq 1 ]]; then
+      SKIP_PHASE2_GATE3=1
+      ok "--resume 模式：Gate 3 已固化，跳过 Phase 2 直接续跑后续阶段。"
+    else
+      set +e
+      pause_confirm "检测到 Gate 3 已固化（nftables 已启用），是否跳过 Phase 2 直接续跑后续阶段？"
+      resume_rc=$?
+      set -e
+      if [[ "$resume_rc" -eq 2 ]]; then
+        exit 2
+      elif [[ "$resume_rc" -eq 0 ]]; then
+        SKIP_PHASE2_GATE3=1
+        ok "将跳过 Phase 2 直接续跑后续阶段。"
+      fi
+    fi
+  fi
+elif [[ -f /etc/nftables.conf ]] && grep -v '^[[:space:]]*#' /etc/nftables.conf 2>/dev/null | grep -q 'table inet host_fw' && systemctl is-enabled --quiet nftables 2>/dev/null; then
+  warn "检测到本主机已启用 nftables 且配置了 table inet host_fw，似乎已执行过阶段 2 加固。"
+  confirm_guard "确认仍要重复执行阶段 2 脚本？"
+fi
+
+if [[ "$RESUME_MODE" -eq 1 && "$SKIP_PHASE2_GATE3" -ne 1 ]]; then
+  err "--resume 需要上次运行已通过 Gate 3 且 nftables.service 已启用；当前不满足续跑条件。"
+  exit 1
+fi
+
+# [v3.2.0 A2 + A10] Phase 2 前集中前置检查（fail-fast，绝不在脚本内打印明文主密码）
+preflight() {
+  info "=== Preflight：集中前置条件检查 ==="
+  local failed=0
+
+  # 1. 强校验预置 /etc/restic/pass（存在、普通文件、非空、root:root、0600）
+  if [[ ! -f /etc/restic/pass || -L /etc/restic/pass ]]; then
+    err "[Preflight] 缺少预置 Restic 主密码文件 /etc/restic/pass（脚本已禁用明文生成打印以防落盘日志）。"
+    echo "    请先在独立终端执行以下命令预置并抄录进离线 Vaultwarden 后再运行本脚本：" >&2
+    echo "    sudo install -d -m 0700 /etc/restic && sudo sh -c 'umask 077; openssl rand -base64 48 > /etc/restic/pass'" >&2
+    failed=1
+  else
+    local pass_stat pass_mode pass_owner pass_size
+    pass_stat="$(stat -c '%a %u:%g %s' /etc/restic/pass 2>/dev/null || echo '0 1:1 0')"
+    read -r pass_mode pass_owner pass_size <<< "$pass_stat"
+    if [[ "$pass_owner" != "0:0" || "$pass_mode" != "600" || "$pass_size" -le 0 ]]; then
+      err "[Preflight] /etc/restic/pass 权限或内容不合格（当前: mode=${pass_mode} owner=${pass_owner} size=${pass_size}；要求: 600 0:0 非空）。"
+      failed=1
+    else
+      ok "[Preflight] /etc/restic/pass 预置校验通过（0600 root:root，size=${pass_size}B）"
+    fi
+  fi
+
+  # 2. 磁盘空间检查（根分区至少 1536 MiB 可用）
+  local avail_mb
+  avail_mb="$(df -Pm / | awk 'NR==2 {print $4}')"
+  if [[ -n "$avail_mb" ]] && (( avail_mb < 1536 )); then
+    err "[Preflight] 根分区可用空间不足（当前 ${avail_mb} MiB，至少需要 1536 MiB）。"
+    failed=1
+  else
+    ok "[Preflight] 根分区可用空间充足（${avail_mb:-unknown} MiB）"
+  fi
+
+  # 3. 关键 HTTPS 源连通性预检（在进入 Gate 3 前提前暴露代理/网络故障）
+  if [[ "${SKIP_NET_PREFLIGHT:-0}" -ne 1 ]]; then
+    local url
+    for url in "https://deb.debian.org/debian/" "https://security.debian.org/debian-security/" "https://download.docker.com/linux/debian/gpg"; do
+      if safe_timeout 15 curl -fsSI --retry 2 --retry-delay 2 --max-time 8 "$url" >/dev/null 2>&1; then
+        ok "[Preflight] 源连通性正常: ${url}"
+      else
+        err "[Preflight] 无法连通 ${url}，请先排查代理或网络后再进入 Gate 3。"
+        failed=1
+      fi
+    done
+  fi
+
+  if [[ "$failed" -ne 0 ]]; then
+    echo "PREFLIGHT=FAIL"
+    exit 1
+  fi
+  echo "PREFLIGHT=PASS"
+}
+
+preflight
+
+STAGE2_STATE_ACTIVE=1
+CURRENT_PHASE="phase2_nftables"
+write_stage2_state "IN_PROGRESS" "$CURRENT_PHASE" "$PREV_GATE3_PASSED"
 
 # ==============================================================================
 # Phase 2：单层防线 nftables 防火墙（动态回滚锚点 + 短路加载）
 # ==============================================================================
+if [[ "$SKIP_PHASE2_GATE3" -eq 0 ]]; then
 info "=== Phase 2：配置 nftables 防火墙（含 5 分钟自动回滚保护） ==="
 systemctl disable --now ufw 2>/dev/null || true
 
@@ -283,11 +481,25 @@ if pause_confirm "新终端 SSH 登录连通正常？选 Y 将拆除回滚定时
   systemctl stop nft-rollback.timer 2>/dev/null || true
   systemctl enable --now nftables
   cp -a /etc/nftables.conf /etc/nftables.rollback.conf
+  GATE3_PASSED_FLAG=1
+  CURRENT_PHASE="phase2_gate3_passed"
+  write_stage2_state "IN_PROGRESS" "$CURRENT_PHASE" "1"
   ok "nftables 已固化自启并刷新回滚锚点"
 else
-  err "未确认连通或等待超时，保留 5 分钟自动回滚定时器并退出脚本。"
+  cp -a /etc/nftables.rollback.conf /etc/nftables.conf 2>/dev/null || true
+  CURRENT_PHASE="aborted_gate3"
+  GATE3_PASSED_FLAG=0
+  write_stage2_state "ABORTED_GATE3" "aborted_gate3" "0"
+  err "未确认连通或等待超时，已将磁盘 /etc/nftables.conf 同步为最小回滚锚点并保留 5 分钟自动回滚定时器。"
   exit 1
 fi
+else
+  GATE3_PASSED_FLAG=1
+  CURRENT_PHASE="phase2_gate3_passed"
+fi
+
+CURRENT_PHASE="phase3_kspp_zram"
+write_stage2_state "IN_PROGRESS" "$CURRENT_PHASE" "1"
 
 # ==============================================================================
 # Phase 3：KSPP 内核自保护、BBR 与纯内存 zram
@@ -393,6 +605,8 @@ ok "KSPP 与纯内存 zram 配置完成"
 # ==============================================================================
 # Phase 4：全链路加密 DNS（Unbound + 状态回滚 + 关键域名与 AD 预检）与 Chrony NTS
 # ==============================================================================
+CURRENT_PHASE="phase4_dns_chrony"
+write_stage2_state "IN_PROGRESS" "$CURRENT_PHASE" "1"
 info "=== Phase 4.1：配置本地 Unbound (DoT + DNSSEC) ==="
 RESOLVED_WAS_ACTIVE=0
 RESOLVED_WAS_ENABLED=0
@@ -530,12 +744,12 @@ grep -q 'ptbtime2.ptb.de' /etc/hosts     || echo '192.53.103.104 ptbtime2.ptb.de
 
 # [v3.0 P1-4] 双源探测 IPv6 到 TCP 4460（Cloudflare + nts.netnod.se），任一不可达即启用 -4
 IPV6_NTS_OK=1
-if ! timeout 4 bash -c 'exec 3<>/dev/tcp/2606:4700:f1::1/4460' 2>/dev/null; then
+if ! safe_timeout 4 bash -c 'exec 3<>/dev/tcp/2606:4700:f1::1/4460' 2>/dev/null; then
   IPV6_NTS_OK=0
 else
   NETNOD_V6="$(dig @127.0.0.1 +short AAAA nts.netnod.se +time=4 2>/dev/null | sed -n '1p' || true)"
   if [[ -n "$NETNOD_V6" ]]; then
-    if ! timeout 4 bash -c "exec 3<>/dev/tcp/${NETNOD_V6}/4460" 2>/dev/null; then
+    if ! safe_timeout 4 bash -c "exec 3<>/dev/tcp/${NETNOD_V6}/4460" 2>/dev/null; then
       IPV6_NTS_OK=0
     fi
   fi
@@ -575,9 +789,11 @@ ok "Chrony NTS 已启动"
 # ==============================================================================
 # Phase 5：Docker Engine 官方源安装（含 GPG 指纹强校验）与安全加固
 # ==============================================================================
+CURRENT_PHASE="phase5_docker"
+write_stage2_state "IN_PROGRESS" "$CURRENT_PHASE" "1"
 info "=== Phase 5：安装并加固 Docker Engine ==="
 install -m 0755 -d /etc/apt/keyrings
-curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+safe_timeout 30 curl -fsSL --retry 3 --retry-delay 3 --max-time 20 https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
 chmod a+r /etc/apt/keyrings/docker.asc
 
 EXPECTED_FPR="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
@@ -598,8 +814,8 @@ Components: stable
 Signed-By: /etc/apt/keyrings/docker.asc
 EOF
 
-apt-get update
-apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+apt_retry update
+apt_retry install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 
 install -d -m 0755 /etc/docker
 cat <<'EOF' > /etc/docker/daemon.json
@@ -713,6 +929,8 @@ systemctl restart systemd-journald
 # ==============================================================================
 # Phase 6.2：4 平台统一告警（含 P2-2 换行净化）、SSH 登录告警与 debsums
 # ==============================================================================
+CURRENT_PHASE="phase6_alerts_restic"
+write_stage2_state "IN_PROGRESS" "$CURRENT_PHASE" "1"
 info "=== Phase 6.2：配置统一离机告警与入侵检测 ==="
 KEEP_EXISTING_WEBHOOK=0
 WEBHOOK_ENV_BACKUP=""
@@ -1000,21 +1218,11 @@ EOF
   )
 fi
 
-if [[ ! -f /etc/restic/pass ]]; then
-  if pause_confirm "立即生成 Restic 高熵主密码并写入 /etc/restic/pass？"; then
-    (umask 077; openssl rand -base64 48 > /etc/restic/pass)
-    warn "请立即将下方 Restic 主密码抄录进物理隔绝的离线 Vaultwarden："
-    cat /etc/restic/pass
-    read -r -p "确认已抄录妥当？按 Enter 清屏继续..." _
-    if [[ -n "${TERM:-}" && "${TERM}" != "unknown" ]]; then
-      clear 2>/dev/null || true
-    fi
-  fi
-fi
+# [v3.2.0 A2] 主密码已由 preflight 强校验预置，严禁在脚本内生成或明文打印主密码
 
 if [[ -f /etc/restic/rclone.conf ]]; then
   chown root:root /etc/restic/rclone.conf && chmod 0600 /etc/restic/rclone.conf
-  if [[ -f /etc/restic/pass ]] && timeout 20 bash -c 'set -a && source /etc/restic/env && restic cat config' >/dev/null 2>&1; then
+  if [[ -f /etc/restic/pass ]] && safe_timeout 20 bash -c 'set -a && source /etc/restic/env && restic cat config' >/dev/null 2>&1; then
     ok "检测到远端 Restic 仓库已初始化，跳过 restic init。"
   else
     set +e
@@ -1035,4 +1243,7 @@ fi
 
 systemctl daemon-reload
 systemctl enable --now debsums-check.timer restic-backup.timer restic-check.timer
+CURRENT_PHASE="completed"
+write_stage2_state "COMPLETED" "completed" "1"
+STAGE2_STATE_ACTIVE=0
 ok "阶段 2 全部配置完成！请执行 sudo reboot，重启后运行 sudo ./03_vps_verify.sh 终审验收。"

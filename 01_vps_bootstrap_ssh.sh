@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 01_vps_bootstrap_ssh.sh (v3.1.3 - 全链路幂等加固版)
+# 01_vps_bootstrap_ssh.sh (v3.2.0 - 实机全链路增强版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 1 (Phase 0 + Phase 1)
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -20,6 +20,8 @@
 set -Eeuo pipefail
 umask 022
 export SYSTEMD_PAGER=""
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 info()  { printf "${CYAN}[INFO]${NC} %s\n" "$*"; }
@@ -27,7 +29,13 @@ ok()    { printf "${GREEN}[OK]${NC} %s\n" "$*"; }
 warn()  { printf "${YELLOW}[WARN]${NC} %s\n" "$*"; }
 err()   { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; }
 
+on_exit_01() {
+  local rc=$?
+  echo "01_RC=${rc}"
+  return "$rc"
+}
 trap 'err "脚本在第 ${LINENO} 行异常退出（命令: ${BASH_COMMAND}）。"' ERR
+trap on_exit_01 EXIT
 
 pause_confirm() {
   local prompt="${1:-确认继续？}"
