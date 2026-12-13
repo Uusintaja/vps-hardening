@@ -1,5 +1,22 @@
 # Changelog — Debian 13 (Trixie) VPS 安全加固脚本套件
 
+## v3.3.0 (2026-12-14) — 轻量架构重构版（逐 Phase 哨兵续跑 + 内置持久化脱敏日志）
+
+`03_vps_verify.sh` 与 `04_nas_backup_ops.sh` 保持与 v3.1.4 / v3.2.0 逐字节一致；将 `01` 与 `02` 升级为更简洁的模块化与可观测架构，同时清零 v3.2.0 独立核验报告中的全部脚本侧缺陷（R1–R8 / A3 / A5 / A9 / A10 / A11 / B1）：
+
+### 架构级改进（`01_vps_bootstrap_ssh.sh` & `02_vps_harden_stack.sh`）
+- **逐 Phase 完成哨兵调度器（`02`）**：将 Phase 2–6 拆分为 5 个独立阶段（`phase2_nftables`、`phase3_kspp_zram`、`phase4_dns_chrony`、`phase5_docker`、`phase6_alerts_restic`），每阶段完成后落盘 `/var/lib/vps-hardening/done/<phase>`。默认重跑自动跳过已完成阶段直接从失败点续跑（彻底消除 Gate 3 后重跑误按回车重开 22/TCP 的 R3 风险）；新增只读 `--status` 与显式 `--force-phase <phase|all>`。
+- **内置持久化脱敏运行目录（`01` & `02`）**：每次运行自动创建唯一目录 `/var/log/vps-hardening/<01|02>-<UTC>-pid<PID>/`（`0700`，永不覆盖历史 attempt，重启不丢）并更新 `latest-01` / `latest-02` 软链，自动产出无 ANSI 噪音的 `events.log` 与结构化终态 `summary.env`（显式区分 `OUTCOME=COMPLETED | CANCELLED | FAILED | SIGNALED`、真实 `EXIT_CODE`、`SIGNAL`、`FAILED_PHASE`、`COMPLETED_PHASES`、服务/定时器状态与 `RESOLV_HEAD`），无需依赖外部 `script` 录屏。
+
+### 脚本侧缺陷清零（对照 v3.2.0 核验报告 R1–R8）
+- **[R1 修复]** `preflight()` 磁盘可用空间检查改为 fail-closed（`df` 返回空或非数字直接判 FAIL）。
+- **[R2 修复]** `preflight()` 网络探测由 HEAD 升级为真实字节 GET（Docker GPG 校验含 `BEGIN PGP PUBLIC KEY BLOCK`，Debian 源用 `--range 0-255` 探测真实 `InRelease`）。
+- **[A10 补强]** 若 `/etc/restic/env` 已存在，`preflight()` 同步校验其 `RESTIC_PASSWORD_FILE` 指向有效文件。
+- **[R4 修复]** `01` 与 `02` 均显式捕获 `INT`（130）与 `TERM`（143）信号，终态输出精确记录 `OUTCOME=SIGNALED` 与真实退出码，不再打印误导性的 `RC=0`。
+- **[R5 修复]** `confirm_guard()` 在用户取消时标记 `OUTCOME=CANCELLED`，与 `OUTCOME=COMPLETED` 严格区分。
+- **[R7 / R8 修复]** 封装 `svc_state()` 消除 `inactive` 重复输出；`EXIT` trap 开头 `trap - ERR; set +e` 消除退出时多余的假 `[ERROR]` 噪音行。
+- **[A11 补强]** Gate 3 提示输出 `T0_UTC` 并明确强调“脚本本身不会自动测试 SSH 连通性，请人工实测后再输入 y”。
+
 ## v3.2.0 (2026-12-14) — Stage A/B 手动实机测试问题全收口版（A1–A12 / B1 / D7）
 
 `03_vps_verify.sh`、`04_nas_backup_ops.sh` 与 `AGENT_RUNBOOK.md` 保持与 v3.1.4 逐字节一致；基于 Stage A（PASS）与 Stage B 三轮手动实机测试报告收口全部核心脚本阻塞项：

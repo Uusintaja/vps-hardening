@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 01_vps_bootstrap_ssh.sh (v3.2.0 - 实机全链路增强版)
+# 01_vps_bootstrap_ssh.sh (v3.3.0 - 轻量架构重构版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 1 (Phase 0 + Phase 1)
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -23,19 +23,84 @@ export SYSTEMD_PAGER=""
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
+SCRIPT_VERSION="v3.3.0"
+STARTED_UTC="$(date -u +%FT%TZ)"
+RUN_LOG_BASE="${VPS_HARDEN_LOG_BASE:-/var/log/vps-hardening}"
+RUN_DIR=""
+EVENTS_LOG=""
+SUMMARY_FILE=""
+RUN_OUTCOME="FAILED"
+CAUGHT_SIGNAL="NONE"
+
+init_run_logging() {
+  if [[ "${EUID}" -eq 0 ]] || [[ -n "${VPS_HARDEN_LOG_BASE:-}" ]]; then
+    local ts
+    ts="$(date -u +%Y%m%dT%H%M%SZ)"
+    RUN_DIR="${RUN_LOG_BASE}/01-${ts}-pid$$"
+    install -d -m 0700 "$RUN_LOG_BASE" "$RUN_DIR" 2>/dev/null || true
+    if [[ -d "$RUN_DIR" && -w "$RUN_DIR" ]]; then
+      EVENTS_LOG="${RUN_DIR}/events.log"
+      SUMMARY_FILE="${RUN_DIR}/summary.env"
+      (umask 077; : > "$EVENTS_LOG") 2>/dev/null || true
+      ln -sfn "$RUN_DIR" "${RUN_LOG_BASE}/latest-01" 2>/dev/null || true
+    fi
+  fi
+}
+
+log_event() {
+  local level="$1"; shift
+  [[ -n "${EVENTS_LOG:-}" ]] && printf '%s [%s] %s\n' "$(date -u +%FT%TZ)" "$level" "$*" >> "$EVENTS_LOG" 2>/dev/null || true
+}
+
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
-info()  { printf "${CYAN}[INFO]${NC} %s\n" "$*"; }
-ok()    { printf "${GREEN}[OK]${NC} %s\n" "$*"; }
-warn()  { printf "${YELLOW}[WARN]${NC} %s\n" "$*"; }
-err()   { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; }
+info()  { printf "${CYAN}[INFO]${NC} %s\n" "$*"; log_event "INFO" "$*"; }
+ok()    { printf "${GREEN}[OK]${NC} %s\n" "$*"; log_event "OK" "$*"; }
+warn()  { printf "${YELLOW}[WARN]${NC} %s\n" "$*"; log_event "WARN" "$*"; }
+err()   { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; log_event "ERROR" "$*"; }
+
+on_signal_01() {
+  CAUGHT_SIGNAL="$1"
+  RUN_OUTCOME="SIGNALED"
+  warn "收到中断信号 SIG${CAUGHT_SIGNAL}，正在退出..."
+  exit "$2"
+}
 
 on_exit_01() {
   local rc=$?
-  echo "01_RC=${rc}"
+  trap - ERR
+  set +e
+  if [[ "$CAUGHT_SIGNAL" != "NONE" ]]; then
+    RUN_OUTCOME="SIGNALED"
+  elif [[ "$rc" -eq 0 && "$RUN_OUTCOME" != "COMPLETED" && "$RUN_OUTCOME" != "CANCELLED" ]]; then
+    RUN_OUTCOME="COMPLETED"
+  elif [[ "$rc" -ne 0 && "$RUN_OUTCOME" != "SIGNALED" ]]; then
+    RUN_OUTCOME="FAILED"
+  fi
+  if [[ -n "${SUMMARY_FILE:-}" ]]; then
+    (
+      umask 077
+      {
+        printf 'SCRIPT_VERSION=%q\n' "$SCRIPT_VERSION"
+        printf 'SCRIPT_NAME=%q\n' "01_vps_bootstrap_ssh.sh"
+        printf 'RUN_DIR=%q\n' "$RUN_DIR"
+        printf 'STARTED_UTC=%q\n' "$STARTED_UTC"
+        printf 'ENDED_UTC=%q\n' "$(date -u +%FT%TZ)"
+        printf 'OUTCOME=%q\n' "$RUN_OUTCOME"
+        printf 'EXIT_CODE=%q\n' "$rc"
+        printf 'SIGNAL=%q\n' "$CAUGHT_SIGNAL"
+      } > "$SUMMARY_FILE"
+    ) 2>/dev/null || true
+  fi
+  echo "01_OUTCOME=${RUN_OUTCOME} 01_RC=${rc}"
+  [[ -n "${RUN_DIR:-}" ]] && echo "01_LOG_DIR=${RUN_DIR}"
   return "$rc"
 }
+
 trap 'err "脚本在第 ${LINENO} 行异常退出（命令: ${BASH_COMMAND}）。"' ERR
+trap 'on_signal_01 INT 130' INT
+trap 'on_signal_01 TERM 143' TERM
 trap on_exit_01 EXIT
+init_run_logging
 
 pause_confirm() {
   local prompt="${1:-确认继续？}"
@@ -65,8 +130,10 @@ confirm_guard() {
   rc=$?
   set -e
   if [[ "$rc" -eq 2 ]]; then
+    RUN_OUTCOME="FAILED"
     exit 2
   elif [[ "$rc" -ne 0 ]]; then
+    RUN_OUTCOME="CANCELLED"
     exit 0
   fi
 }
@@ -115,7 +182,7 @@ warn "防锁死铁律："
 warn "  1) 执行前请实测云商网页 VNC / 串行控制台可正常登录；"
 warn "  2) 确认你的生产 SSH 客户端支持混合后量子 KEX（mlkem768x25519-sha256）："
 warn "     注意 Windows 自带 OpenSSH 9.5p2 不支持！请改用 Win32-OpenSSH 10.4+ / Git OpenSSH 10.3+。"
-pause_confirm "已确认带外 VNC 可用且客户端满足要求？" || exit 0
+confirm_guard "已确认带外 VNC 可用且客户端满足要求？"
 
 # ==============================================================================
 # Phase 0：交房盘点、云代理收紧、冻结 cloud-init 与 UTC 时区
@@ -542,3 +609,4 @@ if [[ -n "$LATEST_KERNEL" && "$LATEST_KERNEL" != "$RUNNING_KERNEL" ]]; then
 else
   ok "阶段 1 全部完成！请使用 ${ADMIN_USER} 登录并运行：sudo ./02_vps_harden_stack.sh"
 fi
+RUN_OUTCOME="COMPLETED"

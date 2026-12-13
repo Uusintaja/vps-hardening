@@ -1,6 +1,6 @@
-# Debian 13 (Trixie) 高敏私人 VPS 加固脚本套件 (v3.2.0)
+# Debian 13 (Trixie) 高敏私人 VPS 加固脚本套件 (v3.3.0)
 
-本压缩包为《01_debian13_docker_hardening_final.md》的配套生产执行脚本（v3.2.0），适用于全新交付的 **Debian 13 "Trixie" (x86_64)** KVM VPS（无外层云安全组，主机原生 `nftables` 为唯一防线）及本地 NAS 抗勒索备份节点。
+本压缩包为《01_debian13_docker_hardening_final.md》的配套生产执行脚本（v3.3.0），适用于全新交付的 **Debian 13 "Trixie" (x86_64)** KVM VPS（无外层云安全组，主机原生 `nftables` 为唯一防线）及本地 NAS 抗勒索备份节点。
 
 ## 文件清单
 
@@ -11,7 +11,7 @@
 | `03_vps_verify.sh` | VPS | `sudo` | Phase 7：重启后 10 项持久化终审验收（支持 `--strict`） |
 | `04_nas_backup_ops.sh` | 本地 NAS | 普通/备份用户 | 三端零知识抗勒索备份闭环：`pull`（每日无密码冷拉取 + 48h 死人开关）、`prune`（月度人工瘦身 + `--dry-run` 回推）、`restore-test`（抽样还原） |
 | `AGENT_RUNBOOK.md` | 控制端 | 只读 | 给执行型 AI Agent 使用的精简硬约束执行规范（红线、停机条件、凭据隔离与人工闸门） |
-| `CHANGELOG.md` | — | — | v2.6 → v3.2.0 完整变更记录 |
+| `CHANGELOG.md` | — | — | v2.6 → v3.3.0 完整变更记录 |
 | `SHA256SUMS` | — | — | 包内所有脚本与文档的 SHA-256 校验值 |
 
 ## 快速部署步骤
@@ -34,8 +34,11 @@
    # 阶段 2 前先预置 Restic 主密码（0600 root:root，抄录进离线 Vaultwarden 后清屏）
    sudo install -d -m 0700 /etc/restic && sudo sh -c 'umask 077; openssl rand -base64 48 > /etc/restic/pass'
 
-   # 阶段 2（以新建普通管理员通过 sudo 运行；若 Gate 3 后因网络中断可带 --resume 续跑）
+   # 阶段 2（以新建普通管理员通过 sudo 运行；若中途因网络中断，直接重跑将自动跳过已完成阶段）
    sudo ./02_vps_harden_stack.sh
+   # 可选：查看阶段进度 / 强制重跑指定阶段
+   sudo ./02_vps_harden_stack.sh --status
+   sudo ./02_vps_harden_stack.sh --force-phase phase5_docker
    sudo reboot
 
    # 阶段 3（重启后终审验收）

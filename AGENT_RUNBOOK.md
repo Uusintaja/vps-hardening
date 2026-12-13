@@ -1,4 +1,4 @@
-# Agent 执行约束手册（AGENT_RUNBOOK — 配合 v3.1.x 脚本使用）
+# Agent 执行约束手册（AGENT_RUNBOOK — 配合 v3.3.x 脚本使用）
 
 > **受众**：执行 VPS 加固或测试任务的 AI Agent。
 > **设计原则**：只写会真正导致失控、自锁、泄密或造假的**硬红线与停机条件**，不堆砌人类官僚审批流程。
@@ -52,5 +52,5 @@ Agent 完成全部阶段或触发停机时，只需输出一份简明回执，�
 1. **脚本版本与校验**：`sha256sum -c SHA256SUMS` 结果。
 2. **关键状态快照**：`uname -r`、`sshd -T | grep -E 'permitrootlogin|passwordauthentication|allowusers|kexalgorithms'`、`swapon --show`。
 3. **DNS 与授时快照**：`dig @127.0.0.1 example.com +dnssec`（含 `ad` 行）、`chronyc -N authdata`、`chronyc tracking`。
-4. **终审验收输出**：`sudo ./03_vps_verify.sh --strict` 完整原始输出及退出码。
+4. **终审验收输出**：`sudo ./03_vps_verify.sh --strict` 完整原始输出及退出码，以及 `/var/log/vps-hardening/latest-01/summary.env` 与 `/var/log/vps-hardening/latest-02/summary.env`。
 5. **偏差与未完成项**：列出任何跳过的可选步骤、遗留 `WARN` 及原因。
