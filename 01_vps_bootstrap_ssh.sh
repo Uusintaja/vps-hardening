@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 01_vps_bootstrap_ssh.sh (v3.3.1 - Vendor 1 核验补丁版)
+# 01_vps_bootstrap_ssh.sh (v3.3.2 - Vendor 1 核验补丁版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 1 (Phase 0 + Phase 1)
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -23,7 +23,7 @@ export SYSTEMD_PAGER=""
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
-SCRIPT_VERSION="v3.3.1"
+SCRIPT_VERSION="v3.3.2"
 STARTED_UTC="$(date -u +%FT%TZ)"
 RUN_LOG_BASE="${VPS_HARDEN_LOG_BASE:-/var/log/vps-hardening}"
 RUN_DIR=""
@@ -44,6 +44,7 @@ init_run_logging() {
         printf "\033[0;31m[ERROR]\033[0m 无法创建任何可写运行日志目录，fail-closed 中止。\n" >&2
         exit 1
       fi
+      printf "\033[1;33m[WARN]\033[0m 本次运行日志已降级至临时目录 %s，持久化软链 %s/latest-01 未更新。\n" "$RUN_DIR" "$RUN_LOG_BASE" >&2
     else
       ln -sfn "$RUN_DIR" "${RUN_LOG_BASE}/latest-01" 2>/dev/null || true
     fi

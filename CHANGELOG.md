@@ -1,5 +1,19 @@
 # Changelog — Debian 13 (Trixie) VPS 安全加固脚本套件
 
+## v3.3.2 (2026-12-14) — Vendor 1 核验收口补丁版（N7 / A9 / A10 / N2·N5 边界）
+
+`03_vps_verify.sh`、`04_nas_backup_ops.sh` 与 `AGENT_RUNBOOK.md` 继续保持与 v3.3.0/v3.3.1 逐字节一致（`03`/`04` 亦与 v3.1.4/v3.2.0 逐字节一致）；仅覆盖 Vendor 1 脚本侧整改项（C1/C2/D1、A5 证据侧与 A12-helper 仍属 Vendor 2 权责，本版不声称关闭）：
+
+### `02_vps_harden_stack.sh`
+- **[N7 修复 / P1] `cleanup_on_exit()` 增加 `LOCK_ACQUIRED` / `STATUS_ONLY` 守卫**：仅在持有单实例锁且非 `--status` 模式时才执行回滚与临时文件清理；`--status` 与锁拒绝的重复启动彻底零副作用，不再误删活动实例的 `/run/resolv.conf.pre-hardening`、`/run/unbound-00-hardening.conf.pre-hardening` 与 `/etc/alert-webhook.env.tmp`。
+- **[A9 收口 / P1] 补齐脱敏原始输出尾部**：`init_run_logging()` 创建 `0600` 的 `raw-output.log` 并通过 `tee` 记录原始 stdout/stderr；非零退出时 `write_failure_diag()` 在 `failure-diag.txt` 中追加脱敏后的 `RAW_OUTPUT_TAIL`（最后 40 行，剥离 ANSI 转义并脱敏 URL 凭据与 Webhook 路径）。
+- **[A10 收口 / P1] `preflight()` 增加 Restic 仓库只读可达性探测**：当 `phase6_alerts_restic` 待执行且 `restic`、`/etc/restic/env`、`/etc/restic/rclone.conf` 已就绪时，在 Phase 2 变更防火墙前执行 `safe_timeout 15` 包装的只读 `restic cat config`（遵守 `SKIP_NET_PREFLIGHT=1`，区分“存储可达但未初始化”与网络/鉴权故障，不打印凭据）。
+- **[N2 边界修复 / P2]** `run_phase()` 删除旧哨兵失败时改为 fail-closed 返回 1，杜绝只读/权限异常导致旧哨兵残留。
+- **[N5 边界修复 / P2]** 日志目录降级至 `/run` 时显式提示持久化软链 `latest-02` 未更新。
+
+### `01_vps_bootstrap_ssh.sh`
+- **[N5 边界修复 / P2]** 日志目录降级至 `/run` 时显式提示持久化软链 `latest-01` 未更新。
+
 ## v3.3.1 (2026-12-14) — Vendor 1 核验整改补丁版（N1–N5 / A9 / A10 / A11）
 
 `03_vps_verify.sh`、`04_nas_backup_ops.sh` 与 `AGENT_RUNBOOK.md` 保持与 v3.3.0 逐字节一致（`03`/`04` 亦与 v3.1.4/v3.2.0 逐字节一致）；仅覆盖 Vendor 1 脚本侧整改项（C1/C2/D1、A5 证据侧与 A12-helper 属 Vendor 2 权责，本版不声称关闭）：

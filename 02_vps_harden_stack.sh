@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 02_vps_harden_stack.sh (v3.3.1 - Vendor 1 核验补丁版)
+# 02_vps_harden_stack.sh (v3.3.2 - Vendor 1 核验补丁版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 2 (Phase 2 ~ Phase 6)
 #
 # v3.3.0 核心架构：
@@ -26,7 +26,7 @@ export SYSTEMD_PAGER=""
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
-SCRIPT_VERSION="v3.3.1"
+SCRIPT_VERSION="v3.3.2"
 STARTED_UTC="$(date -u +%FT%TZ)"
 PHASES=(phase2_nftables phase3_kspp_zram phase4_dns_chrony phase5_docker phase6_alerts_restic)
 
@@ -111,6 +111,8 @@ WEBHOOK_ENV_BACKUP=""
 WEBHOOK_ENV_PENDING_COMMIT=0
 RESOLVED_WAS_ACTIVE=0
 RESOLVED_WAS_ENABLED=0
+LOCK_ACQUIRED=0
+RAW_OUTPUT_LOG=""
 
 init_run_logging() {
   if [[ "$STATUS_ONLY" -eq 1 ]]; then
@@ -127,12 +129,17 @@ init_run_logging() {
         printf "\033[0;31m[ERROR]\033[0m 无法创建任何可写运行日志目录，fail-closed 中止。\n" >&2
         exit 1
       fi
+      printf "\033[1;33m[WARN]\033[0m 本次运行日志已降级至临时目录 %s，持久化软链 %s/latest-02 未更新。\n" "$RUN_DIR" "$RUN_LOG_BASE" >&2
     else
       ln -sfn "$RUN_DIR" "${RUN_LOG_BASE}/latest-02" 2>/dev/null || true
     fi
     EVENTS_LOG="${RUN_DIR}/events.log"
     SUMMARY_FILE="${RUN_DIR}/summary.env"
-    (umask 077; : > "$EVENTS_LOG")
+    RAW_OUTPUT_LOG="${RUN_DIR}/raw-output.log"
+    (umask 077; : > "$EVENTS_LOG"; : > "$RAW_OUTPUT_LOG")
+    if [[ "${VPS_HARDEN_DISABLE_RAW_TEE:-0}" -ne 1 ]]; then
+      exec > >(tee -a "$RAW_OUTPUT_LOG") 2>&1
+    fi
   fi
 }
 
@@ -269,6 +276,17 @@ write_failure_diag() {
       echo "RESTIC_CAT_CONFIG_RC=${restic_rc}"
       echo "--- EVENTS_TAIL (last 30 lines) ---"
       tail -n 30 "${EVENTS_LOG}" 2>/dev/null || echo "(no events.log)"
+      echo "--- RAW_OUTPUT_TAIL (last 40 lines, sanitized) ---"
+      if [[ -n "${RAW_OUTPUT_LOG:-}" && -f "${RAW_OUTPUT_LOG}" ]]; then
+        sleep 0.1
+        tail -n 40 "${RAW_OUTPUT_LOG}" 2>/dev/null \
+          | sed -E -e $'s/\x1b\[[0-9;]*[a-zA-Z]//g' \
+                   -e 's#(https?://)[^/@[:space:]]+:[^/@[:space:]]+@#\1***:***@#g' \
+                   -e 's#https?://[^[:space:]]*(webhook|hook|bot|token|key)[^[:space:]]*#[REDACTED_URL]#Ig' \
+          || echo "(no raw-output.log)"
+      else
+        echo "(no raw-output.log)"
+      fi
       echo "--- NFT_HOST_FW_HEAD ---"
       nft list table inet host_fw 2>/dev/null | sed -n '1,30p' || echo "(no host_fw)"
     } > "$FAILURE_DIAG_FILE"
@@ -286,6 +304,9 @@ cleanup_on_exit() {
   local rc=$?
   trap - ERR
   set +e
+  if [[ "${STATUS_ONLY:-0}" -eq 1 || "${LOCK_ACQUIRED:-0}" -ne 1 ]]; then
+    return "$rc"
+  fi
   if [[ "${DNS_TRANSITION_IN_PROGRESS:-0}" -eq 1 ]]; then
     local lsattr_cur=""
     lsattr_cur="$(lsattr -d /etc/resolv.conf 2>/dev/null | awk '{print $1}' || true)"
@@ -408,6 +429,7 @@ if ! flock -n 9; then
   err "检测到另一个 02_vps_harden_stack.sh 实例正在运行（锁文件: ${LOCK_FILE}），已拒绝重复启动。"
   exit 1
 fi
+LOCK_ACQUIRED=1
 
 init_run_logging
 install -d -m 0700 "$STATE_BASE" "$DONE_DIR"
@@ -548,6 +570,28 @@ preflight() {
         failed=1
       fi
     done
+  fi
+
+  # 4. Restic 远端仓库只读可达性预检（遵守 SKIP_NET_PREFLIGHT，在防火墙变更前提前暴露仓库/凭据故障）
+  if should_run_phase "phase6_alerts_restic"; then
+    if [[ "${SKIP_NET_PREFLIGHT:-0}" -eq 1 ]]; then
+      warn "[Preflight] SKIP_NET_PREFLIGHT=1，已跳过 Restic 仓库可达性只读探测。"
+    elif [[ -f /etc/restic/env && -f /etc/restic/rclone.conf ]] && command -v restic >/dev/null 2>&1; then
+      local rc_probe_err="" rc_probe=0
+      if rc_probe_err="$(safe_timeout 15 bash -c 'set -a && source /etc/restic/env && restic cat config' 2>&1 >/dev/null)"; then
+        ok "[Preflight] Restic 远端仓库只读探测通过（restic cat config rc=0）"
+      else
+        rc_probe=$?
+        if grep -qiE 'Is there a repository at the following location|config file does not exist|unable to open config file' <<< "$rc_probe_err"; then
+          info "[Preflight] Restic 远端存储可达但仓库尚未初始化（将在 Phase 6.3 执行 init）。"
+        else
+          err "[Preflight] Restic 仓库只读可达性探测失败（rc=${rc_probe}），请在变更防火墙前检查网络/代理/rclone.conf。"
+          failed=1
+        fi
+      fi
+    else
+      info "[Preflight] 跳过 Restic 仓库预检（restic 或 /etc/restic/env 或 /etc/restic/rclone.conf 尚未就绪，将在 Phase 6.3 配置后校验）。"
+    fi
   fi
 
   if [[ "$failed" -ne 0 ]]; then
@@ -1458,7 +1502,12 @@ run_phase() {
     return 0
   fi
   CURRENT_PHASE="$p"
-  rm -f "${DONE_DIR}/${p}" 2>/dev/null || true
+  if [[ -e "${DONE_DIR}/${p}" ]]; then
+    if ! rm -f "${DONE_DIR}/${p}"; then
+      err "无法删除阶段 ${p} 的旧哨兵文件 ${DONE_DIR}/${p}，fail-closed 中止以防状态不一致。"
+      return 1
+    fi
+  fi
   info ">>> 开始执行阶段: ${p}"
   "$p"
   (umask 077; date -u +%FT%TZ > "${DONE_DIR}/${p}")
