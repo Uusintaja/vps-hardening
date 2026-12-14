@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# harden.sh (v4.0.1) - Thin Orchestrator for Plugin-Based VPS Hardening System
+# harden.sh (v4.0.2) - Thin Orchestrator for Plugin-Based VPS Hardening System
 # Pure ASCII English CLI | Subprocess Plugin Isolation | Independent Verify
 # ==============================================================================
 set -Eeuo pipefail
@@ -227,7 +227,12 @@ cmd_verify() {
   while (( $# > 0 )); do
     case "$1" in
       --strict) strict=1; shift ;;
-      --only)   only_id="${2:-}"; shift 2 ;;
+      --only)
+        if [[ $# -lt 2 || -z "${2:-}" ]]; then
+          err "Option --only requires a plugin ID."
+          return 2
+        fi
+        only_id="$2"; shift 2 ;;
       -h|--help) usage; return 0 ;;
       *) err "Unknown verify option: $1"; return 2 ;;
     esac
@@ -452,8 +457,18 @@ cmd_apply() {
 
   while (( $# > 0 )); do
     case "$1" in
-      --batch)   filter_batch="${2:-}"; shift 2 ;;
-      --only)    only_id="${2:-}"; shift 2 ;;
+      --batch)
+        if [[ $# -lt 2 || -z "${2:-}" ]]; then
+          err "Option --batch requires a two-digit batch number (e.g. 00, 10)."
+          return 2
+        fi
+        filter_batch="$2"; shift 2 ;;
+      --only)
+        if [[ $# -lt 2 || -z "${2:-}" ]]; then
+          err "Option --only requires a plugin ID."
+          return 2
+        fi
+        only_id="$2"; shift 2 ;;
       --force)   force=1; shift ;;
       --dry-run) dry_run=1; shift ;;
       -h|--help) usage; return 0 ;;
@@ -470,11 +485,13 @@ cmd_apply() {
   plugins_tsv="$(discover_plugins)"
 
   if [[ "$dry_run" -eq 1 ]]; then
+    local dry_matched=0
     printf '=== Dry-Run Execution Plan ===\n'
     while IFS=$'\t' read -r batch fname fpath pid crit desc; do
       [[ -z "$pid" ]] && continue
       [[ -n "$filter_batch" && "$batch" != "$filter_batch" ]] && continue
       [[ -n "$only_id" && "$pid" != "$only_id" ]] && continue
+      dry_matched=1
       local cur_st="PENDING"
       if [[ -r "${STATE_DIR}/${pid}.env" ]]; then
         cur_st="$(awk -F= '$1=="STATUS"{print $2}' "${STATE_DIR}/${pid}.env" 2>/dev/null || echo PENDING)"
@@ -485,6 +502,10 @@ cmd_apply() {
       fi
       printf '  [Batch %s] %-24s %-9s %-10s %s\n' "$batch" "$pid" "$crit" "$action" "$desc"
     done <<< "$plugins_tsv"
+    if [[ "$dry_matched" -eq 0 ]]; then
+      err "No plugins matched the requested filter."
+      return 2
+    fi
     return 0
   fi
 

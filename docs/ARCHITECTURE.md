@@ -1,6 +1,6 @@
-# Debian 13 VPS Hardening System — v4.0.1 架构与契约规范
+# Debian 13 VPS Hardening System — v4.0.2 架构与契约规范
 
-> 本文档为 **v4.0.1 插件化架构** 的权威设计规范与测试验收边界说明，面向维护者、操作员以及独立审计 Agent。
+> 本文档为 **v4.0.2 插件化架构** 的权威设计规范与测试验收边界说明，面向维护者、操作员以及独立审计 Agent。
 
 ---
 
@@ -18,7 +18,7 @@
 ## 2. 目录结构
 
 ```text
-vps-hardening-v4.0.1/
+vps-hardening-v4.0.2/
   harden.sh                       # 薄总控（apply | verify | status | list）
   04_nas_backup_ops.sh            # 本地 NAS 侧三端零知识抗勒索备份脚本（独立于 VPS 总控）
   lib/
@@ -126,7 +126,7 @@ vps-hardening-v4.0.1/
 - **Restic 探针精准分类（A10）与 Fail-Closed**：`40_restic_backup.sh` 缺少 `/etc/restic/rclone.conf` 时在启用定时器前直接 fail-closed 退出（总控记 `FAILED` 并整体 `PASS_DEGRADED`），绝不写虚假 `DONE`；`probe_restic_repo()` 仅在 `rc == 10` 且明确输出 `repository does not exist` / `config: no such file or directory` 且不含网络/鉴权错误词时判定为“未初始化”。
 - **三端零知识备份铁律**：VPS 侧仅校验预置 `/etc/restic/pass`（`0600 root:root`），严禁生成或打印主密码；NAS 侧 `04_nas_backup_ops.sh` 日常 `pull` 零密码不可变拉取，仅人工 `prune`/`restore-test` 时内存态输入密码并在 `EXIT` 强制 `unset`。
 - **防火墙防清表与冲突守卫**：`10_nftables.sh` 严禁调用 `nft flush ruleset`，且拒绝覆盖含 `cn_ipv4` 或 `dport 443` 的既有规则集，仅原子重建 `table inet host_fw`，保留 Docker 网络表并自带 5 分钟自动回滚 + 240s 实时倒计时闸门。
-- **Docker 29.x 前置锁定与活体隔离检查**：`30_docker_engine.sh` 在 `apt install` 前写入 `/etc/apt/preferences.d/docker-major-pin`（可通过 `HARDEN_PIN_DOCKER_29=0` 关闭），安装后校验版本并在 `verify` 中验证 `docker info` 活体 `userns`、`/srv/*` 权限 `0750` 以及管理员未加入 `docker` 组。
+- **Docker 29.x 前置锁定与活体隔离检查**：`30_docker_engine.sh` 在 `apt install` 前写入 `/etc/apt/preferences.d/docker-major-pin`（可通过 `HARDEN_PIN_DOCKER_29=0` 移除既有 pin 并关闭，且无论是否锁定均强制校验 `>=29.3.1`），安装后校验版本并在 `verify` 中验证 `docker info` 活体 `userns`、`/srv/*` 权限 `0750` 以及管理员未加入 `docker` 组。
 
 ---
 

@@ -3,7 +3,8 @@
 # tests/02_orchestrator_and_locking.sh
 # Tests batch ordering, required vs optional grading, fail-closed default,
 # --force stale state fail-closed removal, flock rejection, status isolation,
-# Batch 00 handoff reminder, admin username validation, and zram empty-swap guard
+# Batch 00 handoff reminder, admin username validation, zram empty-swap guard,
+# and apply --dry-run filter/arg validation
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -208,6 +209,24 @@ if [[ -n "$swap_out" ]] && awk 'NF>0 && $1 !~ /^\/dev\/zram/ {found=1} END{exit 
   fail "zram empty swap_out triggered false positive"
 else
   pass "zram empty swap_out does not false-positive disk-swap-still-active"
+fi
+
+# 9. apply --dry-run invalid --only returns rc=2 with zero disk writes, and missing option arg returns rc=2
+DRY_TMP="${TMP}/dry_invalid"
+set +e
+HARDEN_ALLOW_NONROOT=1 HARDEN_PLUGIN_DIR="$PDIR" HARDEN_STATE_DIR="${DRY_TMP}/state" \
+  HARDEN_LOG_BASE="${DRY_TMP}/logs" HARDEN_LOCK_FILE="${DRY_TMP}/lock" \
+  "${ROOT_DIR}/harden.sh" apply --dry-run --only no_such >"${TMP}/dry_inv.out" 2>&1
+rc_dinv=$?
+HARDEN_ALLOW_NONROOT=1 HARDEN_PLUGIN_DIR="$PDIR" \
+  "${ROOT_DIR}/harden.sh" apply --dry-run --batch >"${TMP}/dry_miss.out" 2>&1
+rc_dmiss=$?
+set -e
+if [[ $rc_dinv -eq 2 && ! -e "$DRY_TMP" && $rc_dmiss -eq 2 ]] \
+   && grep -q 'Option --batch requires' "${TMP}/dry_miss.out"; then
+  pass "apply --dry-run rejects unmatched --only (rc=2, zero writes) and missing --batch arg (rc=2)"
+else
+  fail "apply --dry-run arg checks failed: rc_dinv=$rc_dinv rc_dmiss=$rc_dmiss"
 fi
 
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

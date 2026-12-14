@@ -1,5 +1,18 @@
 # Changelog — Debian 13 VPS Hardening System
 
+## v4.0.2 (2026-12-14) — Read-Only Verify & Pre-Apply Polish
+Based on v4.0.1 real-VM cross-audit (`v4.0.1-verification-20261214T111310Z.md`):
+
+### P2 Fixes
+- **30_unattended_upgrades (`plugins/30_unattended_upgrades.sh`)**: Replaced `unattended-upgrade --dry-run` in `cmd_verify` (which upstream `2.12` still uses to touch `/var/lib/apt/periodic/unattended-upgrades-stamp` and acquire dpkg locks) with strictly read-only `apt-config dump` effective-config verification, eliminating 48h stale-alert masking and lock contention.
+- **Test Suite State Assertions (`tests/03_verify_subsystem.sh`)**: Added controlled copy-tree real-plugin failure injection test (`15_injected_fail.sh` -> exact `REQUIRED_FAIL` delta + `OVERALL=FAIL`) and exact unhardened host `REQUIRED_FAIL` / `REQUIRED_DEGRADED` / `REQUIRED_NOT_APPLIED` count assertions.
+
+### P3 Fixes
+- **Restic Zero-Cache Probe (`lib/common.sh`)**: Added `--no-cache` to `restic --no-cache cat config` in `probe_restic_repo()` so `verify` writes zero cache files outside its evidence bundle.
+- **Docker >=29.3.1 Baseline & Pin Removal (`plugins/30_docker_engine.sh`)**: Enforced `dpkg --compare-versions ge 29.3.1` in both `apply` and `verify` (independent of pinning), and explicitly removed `/etc/apt/preferences.d/docker-major-pin` when `HARDEN_PIN_DOCKER_29=0`.
+- **Full OpenSSH Live Assertions (`plugins/02_openssh_pq.sh`)**: Extended `sshd -T` live `verify` assertions to cover `CASignatureAlgorithms`, `PerSourceNetBlockSize`, `PerSourcePenaltyExemptList`, `AuthenticationMethods`, and `AllowUsers`.
+- **CLI & nftables Polish (`harden.sh`, `plugins/10_nftables.sh`)**: `apply --dry-run` now returns `rc=2` on unmatched `--only`/`--batch` filters (zero disk writes), missing `--batch`/`--only` values fail with explicit `rc=2` errors, and `10_nftables.sh` strips inline `#` comments before matching `cn_ipv4`/`dport 443`.
+
 ## v4.0.1 (2026-12-14) — Cross-Audit Hardening & Security Parity Patch
 Based on real-VM Debian 13 cross-audit (`v4.0.0-verification-20261214T100302Z.md`):
 

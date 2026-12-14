@@ -218,8 +218,23 @@ cmd_verify() {
     if ! grep -qi '^pubkeyacceptedalgorithms .*ssh-ed25519' <<< "$sshd_out"; then
       status="FAIL"; notes+=("pubkeyacceptedalgorithms-missing")
     fi
+    if ! grep -qi '^casignaturealgorithms .*ssh-ed25519' <<< "$sshd_out"; then
+      status="FAIL"; notes+=("casignaturealgorithms-missing")
+    fi
     if ! grep -qi '^persourcepenalties ' <<< "$sshd_out"; then
       status="FAIL"; notes+=("persourcepenalties-missing")
+    fi
+    if ! grep -qi '^persourcenetblocksize 32:64$' <<< "$sshd_out"; then
+      status="FAIL"; notes+=("persourcenetblocksize!=32:64")
+    fi
+    if ! grep -qi '^persourcepenaltyexemptlist .*127\.0\.0\.0/8' <<< "$sshd_out"; then
+      status="FAIL"; notes+=("persourcepenaltyexemptlist-missing")
+    fi
+    if ! grep -qi '^authenticationmethods publickey$' <<< "$sshd_out"; then
+      status="FAIL"; notes+=("authenticationmethods!=publickey")
+    fi
+    if ! grep -qi '^allowusers [^[:space:]]' <<< "$sshd_out"; then
+      status="FAIL"; notes+=("allowusers-missing")
     fi
     if [[ "$(svc_state ssh.service)" != "active" ]]; then
       status="FAIL"; notes+=("ssh.service!=active")
@@ -233,7 +248,7 @@ cmd_verify() {
   {
     printf 'SSH_SERVICE=%s\n' "$(svc_state ssh.service)"
     if command -v sshd >/dev/null 2>&1; then
-      sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|authenticationmethods|kexalgorithms|hostkeyalgorithms|pubkeyacceptedalgorithms|casignaturealgorithms|persourcepenalties|allowusers|allowtcpforwarding) ' || true
+      sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|authenticationmethods|kexalgorithms|hostkeyalgorithms|pubkeyacceptedalgorithms|casignaturealgorithms|persourcepenalties|persourcenetblocksize|persourcepenaltyexemptlist|allowusers|allowtcpforwarding) ' || true
     fi
   } >> "$detail_file"
 

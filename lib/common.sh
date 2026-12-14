@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.0.1)
+# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.0.2)
 # ==============================================================================
 
 # Guard against double-sourcing
 [[ -n "${_VPS_HARDEN_COMMON_LOADED:-}" ]] && return 0
 _VPS_HARDEN_COMMON_LOADED=1
 
-HARDEN_VERSION="v4.0.1"
+HARDEN_VERSION="v4.0.2"
 
 # Pure ASCII logging helpers
 info() { printf '[INFO] %s\n' "$*"; }
@@ -161,7 +161,7 @@ probe_restic_repo() {
   local out=""
   local rc=0
 
-  if out="$(safe_timeout "$timeout_sec" bash -c 'set -a && source "$1" && restic cat config' _ "$env_file" 2>&1 >/dev/null)"; then
+  if out="$(safe_timeout "$timeout_sec" bash -c 'set -a && source "$1" && restic --no-cache cat config' _ "$env_file" 2>&1 >/dev/null)"; then
     return 0
   else
     rc=$?

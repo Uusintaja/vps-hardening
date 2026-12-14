@@ -3,7 +3,8 @@
 # tests/03_verify_subsystem.sh
 # Tests write_detail_header helper, independent verify subsystem (default vs
 # --strict NOT_APPLIED and --strict required DEGRADED), dual human/agent 3-tier
-# evidence bundle, system_posture, and real 13-plugin assertions
+# evidence bundle, system_posture, real 13-plugin counts/statuses, and injected
+# required FAIL detection
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -133,7 +134,7 @@ else
   fail "verify --strict required DEGRADED failed: rc=$rc_deg_strict out=$(cat "${TMP}/v_deg_strict.out")"
 fi
 
-# 5. Real 13-plugin read-only verify assertions (closes V4-P1-04 blind spot)
+# 5. Real 13-plugin read-only verify: detail headers + exact summary counts
 set +e
 SKIP_NET_PREFLIGHT=1 HARDEN_LOG_BASE="${TMP}/real_logs" \
   "${ROOT_DIR}/harden.sh" verify >"${TMP}/v_real.out" 2>"${TMP}/v_real.err"
@@ -150,26 +151,81 @@ for p in "${ROOT_DIR}/plugins"/*.sh; do
   fi
 done
 
+base_req_fail="$(awk -F= '$1=="REQUIRED_FAIL"{print $2}' "${REAL_VDIR}/summary.env" 2>/dev/null || echo -1)"
+base_req_deg="$(awk -F= '$1=="REQUIRED_DEGRADED"{print $2}' "${REAL_VDIR}/summary.env" 2>/dev/null || echo -1)"
+base_req_na="$(awk -F= '$1=="REQUIRED_NOT_APPLIED"{print $2}' "${REAL_VDIR}/summary.env" 2>/dev/null || echo -1)"
+
 if [[ -f "${REAL_VDIR}/summary.env" && -f "${REAL_VDIR}/checks.tsv" ]] \
    && ! grep -qi 'invalid option' "${TMP}/v_real.out" "${TMP}/v_real.err" \
    && grep -qx -- '--- LISTENING_SOCKETS ---' "${REAL_VDIR}/details/system_posture.txt" \
-   && [[ $bad_details -eq 0 ]]; then
-  pass "real 13-plugin verify wrote valid evidence headers for all 13 plugins + system_posture (rc=${rc_real})"
+   && [[ $bad_details -eq 0 && "$base_req_deg" -eq 0 ]]; then
+  pass "real 13-plugin verify wrote valid evidence headers and REQUIRED_DEGRADED=0 (rc=${rc_real})"
 else
-  fail "real 13-plugin verify defect: rc=${rc_real} bad_details=${bad_details} err=$(cat "${TMP}/v_real.err")"
+  fail "real 13-plugin verify defect: rc=${rc_real} bad_details=${bad_details} req_deg=${base_req_deg} err=$(cat "${TMP}/v_real.err")"
 fi
 
-# 6. On an unhardened host (no 00-hardening.conf), real verify --strict MUST return non-zero (rc=1)
+# 6. Controlled real-plugin copy-tree: inject deliberate required FAIL and assert exact count delta
+INJ_ROOT="${TMP}/inj_tree"
+INJ_PDIR="${INJ_ROOT}/plugins"
+mkdir -p "$INJ_PDIR"
+ln -s "${ROOT_DIR}/lib" "${INJ_ROOT}/lib"
+cp "${ROOT_DIR}/plugins"/*.sh "$INJ_PDIR/"
+cat > "${INJ_PDIR}/15_injected_fail.sh" << EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+source "${ROOT_DIR}/lib/common.sh"
+case "\${1:-}" in
+  meta) printf 'PLUGIN_ID=15_injected_fail\nPLUGIN_BATCH=15\nPLUGIN_CRITICALITY=required\nPLUGIN_DESCRIPTION=Injected required fail\n' ;;
+  verify) write_detail_header "\$2" "15_injected_fail" "FAIL" "deliberate failure"; exit 1 ;;
+esac
+EOF
+chmod 0755 "${INJ_PDIR}/15_injected_fail.sh"
+
+set +e
+SKIP_NET_PREFLIGHT=1 HARDEN_PLUGIN_DIR="$INJ_PDIR" HARDEN_LOG_BASE="${TMP}/inj_logs" \
+  "${ROOT_DIR}/harden.sh" verify >"${TMP}/v_inj.out" 2>&1
+rc_inj=$?
+set -e
+inj_req_fail="$(awk -F= '$1=="REQUIRED_FAIL"{print $2}' "${TMP}/inj_logs/latest-verify/summary.env" 2>/dev/null || echo -1)"
+expected_inj_fail=$(( base_req_fail + 1 ))
+if [[ $rc_inj -eq 1 && "$inj_req_fail" -eq "$expected_inj_fail" ]] \
+   && grep -q '^OVERALL=FAIL$' "${TMP}/inj_logs/latest-verify/summary.env" \
+   && grep -q $'15_injected_fail\trequired\tFAIL\t' "${TMP}/inj_logs/latest-verify/checks.tsv"; then
+  pass "real-plugin copy-tree detects injected required FAIL (rc=1, REQUIRED_FAIL=${inj_req_fail})"
+else
+  fail "injected required FAIL check failed: rc=$rc_inj got=$inj_req_fail expected=$expected_inj_fail"
+fi
+
+# 7. On an unhardened host (no 00-hardening.conf), assert exact default + --strict counts
 if [[ ! -f /etc/ssh/sshd_config.d/00-hardening.conf ]]; then
+  os_id="unknown" os_ver="unknown"
+  if [[ -f /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    source /etc/os-release
+    os_id="${ID:-unknown}"; os_ver="${VERSION_ID:-unknown}"
+  fi
   set +e
   SKIP_NET_PREFLIGHT=1 HARDEN_LOG_BASE="${TMP}/real_logs_strict" \
     "${ROOT_DIR}/harden.sh" verify --strict >"${TMP}/v_real_strict.out" 2>"${TMP}/v_real_strict.err"
   rc_rs=$?
   set -e
-  if [[ $rc_rs -eq 1 ]] && grep -q '^OVERALL=FAIL$' "${TMP}/real_logs_strict/latest-verify/summary.env"; then
-    pass "real 13-plugin verify --strict rejects unhardened host fail-closed (OVERALL=FAIL, rc=1)"
+  strict_req_fail="$(awk -F= '$1=="REQUIRED_FAIL"{print $2}' "${TMP}/real_logs_strict/latest-verify/summary.env" 2>/dev/null || echo -1)"
+  if [[ "$os_id" == "debian" && "$os_ver" == "13" ]]; then
+    if [[ $rc_real -eq 0 && "$base_req_fail" -eq 0 && "$base_req_na" -eq 8 \
+       && $rc_rs -eq 1 && "$strict_req_fail" -eq 8 ]] \
+       && grep -q '^OVERALL=INCOMPLETE$' "${REAL_VDIR}/summary.env" \
+       && grep -q '^OVERALL=FAIL$' "${TMP}/real_logs_strict/latest-verify/summary.env"; then
+      pass "unhardened Debian 13 host: default=INCOMPLETE(rc=0,NA=8) & strict=FAIL(rc=1,FAIL=8)"
+    else
+      fail "unhardened Debian 13 counts mismatch: rc_real=$rc_real fail=$base_req_fail na=$base_req_na rc_rs=$rc_rs strict_fail=$strict_req_fail"
+    fi
   else
-    fail "real verify --strict failed to reject unhardened host: rc=$rc_rs sum=$(cat "${TMP}/real_logs_strict/latest-verify/summary.env" 2>/dev/null || true)"
+    if [[ $rc_rs -eq 1 && "$strict_req_fail" -eq 8 ]] \
+       && grep -q '^OVERALL=FAIL$' "${TMP}/real_logs_strict/latest-verify/summary.env"; then
+      pass "unhardened host (non-Debian13): real verify --strict rejects fail-closed (rc=1, REQUIRED_FAIL=8)"
+    else
+      fail "unhardened host strict mismatch: rc_rs=$rc_rs strict_fail=$strict_req_fail"
+    fi
   fi
 fi
 

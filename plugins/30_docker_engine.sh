@@ -61,7 +61,7 @@ Components: stable
 Signed-By: /etc/apt/keyrings/docker.asc
 EOF
 
-  # Write Docker 29.x pin BEFORE apt install so initial install respects the pin (V4-P3-02)
+  # Write or remove Docker 29.x pin BEFORE apt install (V4-P3-02)
   if [[ "${HARDEN_PIN_DOCKER_29:-1}" -eq 1 ]]; then
     cat <<'EOF' > /etc/apt/preferences.d/docker-major-pin
 Package: docker-ce docker-ce-cli docker-ce-rootless-extras
@@ -69,6 +69,9 @@ Pin: version 5:29.*
 Pin-Priority: 1001
 EOF
     ok "Pinned Docker packages to 29.x series before installation"
+  else
+    rm -f /etc/apt/preferences.d/docker-major-pin
+    info "HARDEN_PIN_DOCKER_29=0; ensured /etc/apt/preferences.d/docker-major-pin is removed"
   fi
 
   apt_retry update
@@ -111,6 +114,10 @@ EOF
   local installed_ver
   installed_ver="$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)"
   info "Docker server version: ${installed_ver}"
+  if ! dpkg --compare-versions "$installed_ver" ge "29.3.1" 2>/dev/null; then
+    err "Docker server version '${installed_ver}' is below required baseline >= 29.3.1."
+    exit 1
+  fi
   if [[ "${HARDEN_PIN_DOCKER_29:-1}" -eq 1 && ! "$installed_ver" =~ ^29\. ]]; then
     err "Docker server version '${installed_ver}' does not match pinned 29.x series."
     exit 1
@@ -140,7 +147,9 @@ cmd_verify() {
       if ! grep -q 'userns' <<< "$dsec"; then
         status="FAIL"; notes+=("live-userns-not-active")
       fi
-      if [[ -f /etc/apt/preferences.d/docker-major-pin && ! "$dver" =~ ^29\. ]]; then
+      if ! dpkg --compare-versions "$dver" ge "29.3.1" 2>/dev/null; then
+        status="FAIL"; notes+=("docker-ver<29.3.1:${dver}")
+      elif [[ -f /etc/apt/preferences.d/docker-major-pin && ! "$dver" =~ ^29\. ]]; then
         if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
         notes+=("docker-ver!=29.x:${dver}")
       fi

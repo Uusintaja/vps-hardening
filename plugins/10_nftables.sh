@@ -25,7 +25,7 @@ EOF
 
 cmd_apply() {
   # Guard against Document 2 chained-proxy ruleset (cn_ipv4 or dport 443) overwrite
-  if [[ -f /etc/nftables.conf ]] && grep -v '^[[:space:]]*#' /etc/nftables.conf 2>/dev/null | grep -Eq '(^|[^[:alnum:]_])(cn_ipv4|dport[[:space:]]+443)([^[:alnum:]_]|$)'; then
+  if [[ -f /etc/nftables.conf ]] && sed 's/#.*//' /etc/nftables.conf 2>/dev/null | grep -Eq '(^|[^[:alnum:]_])(cn_ipv4|dport[[:space:]]+443)([^[:alnum:]_]|$)'; then
     err "Detected Document 2 or custom 443 ruleset (cn_ipv4 or dport 443) in /etc/nftables.conf; refusing to overwrite."
     exit 1
   fi

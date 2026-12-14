@@ -97,7 +97,7 @@ cmd_verify() {
   local detail_file="$1"
   local status="PASS"
   local notes=()
-  local dry_run_status="skipped"
+  local apt_cfg_dump="" apt_cfg_status="skipped"
 
   if [[ ! -f /etc/apt/apt.conf.d/20auto-upgrades || ! -f /etc/systemd/journald.conf.d/00-limits.conf ]]; then
     status="NOT_APPLIED"
@@ -115,24 +115,34 @@ cmd_verify() {
     if [[ "$(svc_state apt-daily-upgrade.timer)" != "active" ]]; then
       status="FAIL"; notes+=("apt-daily-upgrade.timer!=active")
     fi
-    if command -v unattended-upgrade >/dev/null 2>&1; then
-      if safe_timeout 20 unattended-upgrade --dry-run >/dev/null 2>&1; then
-        dry_run_status="pass"
+    # Strictly read-only effective APT config check (zero stamp/log/lock writes)
+    if command -v apt-config >/dev/null 2>&1; then
+      if apt_cfg_dump="$(apt-config dump 2>/dev/null)"; then
+        apt_cfg_status="ok"
+        if ! grep -q '^APT::Periodic::Unattended-Upgrade "1";' <<< "$apt_cfg_dump"; then
+          status="FAIL"; notes+=("apt-config:unattended!=1")
+        fi
+        if ! grep -q '^Unattended-Upgrade::Automatic-Reboot "true";' <<< "$apt_cfg_dump"; then
+          status="FAIL"; notes+=("apt-config:auto-reboot!=true")
+        fi
+        if ! grep -q 'origin=Docker,label=Docker CE' <<< "$apt_cfg_dump"; then
+          status="FAIL"; notes+=("apt-config:docker-origin-missing")
+        fi
       else
-        dry_run_status="fail"
-        status="FAIL"; notes+=("unattended-upgrade-dry-run-failed")
+        apt_cfg_status="fail"
+        status="FAIL"; notes+=("apt-config-dump-failed")
       fi
     fi
   fi
 
-  local summary="unattended_upgrades=${status} (dry_run=${dry_run_status})"
+  local summary="unattended_upgrades=${status} (apt_cfg=${apt_cfg_status})"
   (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
 
   write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
   {
     printf 'APT_DAILY_TIMER=%s\n' "$(svc_state apt-daily.timer)"
     printf 'APT_DAILY_UPGRADE_TIMER=%s\n' "$(svc_state apt-daily-upgrade.timer)"
-    printf 'DRY_RUN=%s\n' "$dry_run_status"
+    printf 'APT_CONFIG_CHECK=%s\n' "$apt_cfg_status"
     cat /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null || true
     cat /etc/apt/apt.conf.d/51-custom-reboot 2>/dev/null || true
     cat /etc/apt/apt.conf.d/52-docker-origin 2>/dev/null || true
