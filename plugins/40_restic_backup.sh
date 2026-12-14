@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# plugins/40_restic_backup.sh - Batch 40 | optional
+# Zero-knowledge Restic backup + timers with fixed A10 rc=10 reachability probe
+# ==============================================================================
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+
+PLUGIN_ID="40_restic_backup"
+PLUGIN_BATCH="40"
+PLUGIN_CRITICALITY="optional"
+PLUGIN_DESCRIPTION="Zero-knowledge Restic encrypted backup and weekly check timers"
+
+cmd_meta() {
+  cat <<EOF
+PLUGIN_ID=${PLUGIN_ID}
+PLUGIN_BATCH=${PLUGIN_BATCH}
+PLUGIN_CRITICALITY=${PLUGIN_CRITICALITY}
+PLUGIN_DESCRIPTION=${PLUGIN_DESCRIPTION}
+EOF
+}
+
+validate_restic_pass() {
+  local pass_file="${1:-/etc/restic/pass}"
+  if [[ ! -f "$pass_file" || -L "$pass_file" ]]; then
+    err "Missing pre-seeded Restic master password file: ${pass_file}"
+    err "Create it manually before running this plugin (never generated/printed by scripts):"
+    err "  sudo install -d -m 0700 /etc/restic && sudo sh -c 'umask 077; openssl rand -base64 48 > /etc/restic/pass'"
+    return 1
+  fi
+  local st mode owner size
+  st="$(stat -c '%a %u:%g %s' "$pass_file" 2>/dev/null || echo '777 1:1 0')"
+  read -r mode owner size <<< "$st"
+  if [[ "$owner" != "0:0" || "$mode" != "600" || ! "$size" =~ ^[0-9]+$ || "$size" -le 0 ]]; then
+    err "Invalid ${pass_file} metadata (mode=${mode} owner=${owner} size=${size}; require 600 0:0 non-empty)."
+    return 1
+  fi
+  return 0
+}
+
+validate_rclone_conf() {
+  local conf_file="${1:-/etc/restic/rclone.conf}"
+  if [[ ! -e "$conf_file" && ! -L "$conf_file" ]]; then
+    return 2  # Not pre-seeded yet
+  fi
+  if [[ ! -f "$conf_file" || -L "$conf_file" ]]; then
+    err "${conf_file} must be a regular non-symlink file."
+    return 1
+  fi
+  local st mode owner size
+  st="$(stat -c '%a %u:%g %s' "$conf_file" 2>/dev/null || echo '777 1:1 0')"
+  read -r mode owner size <<< "$st"
+  if [[ "$owner" != "0:0" || ! "$mode" =~ ^[0-7]+$ ]] || (( (8#${mode} & 8#077) != 0 )) || [[ ! "$size" =~ ^[0-9]+$ || "$size" -le 0 ]]; then
+    err "Invalid ${conf_file} metadata (mode=${mode} owner=${owner} size=${size}; require 0600 0:0 non-empty)."
+    return 1
+  fi
+  return 0
+}
+
+cmd_apply() {
+  install -d -m 0700 /etc/restic
+
+  validate_restic_pass /etc/restic/pass
+
+  local rclone_rc=0
+  if validate_rclone_conf /etc/restic/rclone.conf; then
+    rclone_rc=0
+  else
+    rclone_rc=$?
+  fi
+  if [[ "$rclone_rc" -eq 1 ]]; then
+    exit 1
+  fi
+
+  if [[ ! -f /etc/restic/env ]]; then
+    (
+      umask 077
+      cat <<'EOF' > /etc/restic/env
+RESTIC_REPOSITORY="rclone:gdrive_bak:vps-restic-repo"
+RESTIC_PASSWORD_FILE="/etc/restic/pass"
+RCLONE_CONFIG="/etc/restic/rclone.conf"
+EOF
+    )
+    ok "Created default /etc/restic/env"
+  else
+    info "Preserving existing /etc/restic/env"
+  fi
+
+  cat <<'EOF' > /usr/local/sbin/vps-backup.sh
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+set -a
+source /etc/restic/env
+set +a
+
+DOCKER_ROOT="$(docker info -f '{{.DockerRootDir}}')"
+if [[ -z "$DOCKER_ROOT" || ! -d "${DOCKER_ROOT}/volumes" ]]; then
+  echo "ERROR: Docker volumes dir (${DOCKER_ROOT:-empty}/volumes) unavailable! Aborting backup." >&2
+  exit 1
+fi
+
+BACKUP_PATHS=(/etc /srv/compose /srv/data /srv/backups "${DOCKER_ROOT}/volumes")
+/usr/bin/restic backup --one-file-system --exclude-caches "${BACKUP_PATHS[@]}"
+EOF
+  chmod 0700 /usr/local/sbin/vps-backup.sh
+
+  cat <<'EOF' > /etc/systemd/system/restic-backup.service
+[Unit]
+Description=Restic Encrypted Backup to Remote
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+OnFailure=notify-failure@%n.service
+[Service]
+Type=oneshot
+CacheDirectory=restic
+CacheDirectoryMode=0700
+Environment=XDG_CACHE_HOME=/var/cache/restic
+ExecStart=/usr/local/sbin/vps-backup.sh
+NoNewPrivileges=yes
+PrivateTmp=yes
+EOF
+
+  cat <<'EOF' > /etc/systemd/system/restic-backup.timer
+[Unit]
+Description=Daily Restic Backup at 02:00 UTC
+[Timer]
+OnCalendar=*-*-* 02:00:00
+RandomizedDelaySec=15m
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+
+  cat <<'EOF' > /etc/systemd/system/restic-check.service
+[Unit]
+Description=Weekly Restic Repository Integrity Check
+After=network-online.target
+Wants=network-online.target
+OnFailure=notify-failure@%n.service
+[Service]
+Type=oneshot
+CacheDirectory=restic
+CacheDirectoryMode=0700
+Environment=XDG_CACHE_HOME=/var/cache/restic
+EnvironmentFile=/etc/restic/env
+ExecStart=/usr/bin/restic check --read-data-subset=5%
+NoNewPrivileges=yes
+PrivateTmp=yes
+EOF
+
+  cat <<'EOF' > /etc/systemd/system/restic-check.timer
+[Unit]
+Description=Weekly Restic Check on Sunday at 03:00 UTC
+[Timer]
+OnCalendar=Sun *-*-* 03:00:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now restic-backup.timer restic-check.timer
+
+  if [[ "$rclone_rc" -eq 2 ]]; then
+    warn "/etc/restic/rclone.conf not pre-seeded; timers installed, upload rclone.conf (0600) and re-run '--only 40_restic_backup --force' to initialize."
+    exit 0
+  fi
+
+  if [[ "${SKIP_NET_PREFLIGHT:-0}" -eq 1 ]]; then
+    warn "SKIP_NET_PREFLIGHT=1; skipping remote Restic repository probe/init."
+    exit 0
+  fi
+
+  # Fixed A10 probe: rc=0 (initialized), rc=10 (uninitialized), rc=1 (network/auth/timeout FAIL)
+  local probe_rc=0
+  if probe_restic_repo /etc/restic/env 15; then
+    probe_rc=0
+  else
+    probe_rc=$?
+  fi
+
+  if [[ "$probe_rc" -eq 0 ]]; then
+    ok "Remote Restic repository is reachable and already initialized."
+  elif [[ "$probe_rc" -eq 10 ]]; then
+    info "Remote storage reachable and repository not yet initialized (rc=10)."
+    if tty_confirm "Initialize remote Restic repository now (restic init)?"; then
+      bash -c 'set -a && source /etc/restic/env && restic init'
+      ok "Remote Restic repository initialized successfully"
+    else
+      warn "Skipped restic init by user choice."
+    fi
+  else
+    err "Remote Restic repository probe failed (network/timeout/auth error); check proxy and /etc/restic/rclone.conf."
+    exit 1
+  fi
+}
+
+cmd_verify() {
+  local detail_file="$1"
+  local status="PASS"
+  local notes=()
+
+  if [[ ! -f /etc/systemd/system/restic-backup.timer || ! -x /usr/local/sbin/vps-backup.sh ]]; then
+    status="NOT_APPLIED"
+    notes+=("missing:restic-units")
+  else
+    if [[ ! -f /etc/restic/pass ]]; then
+      status="FAIL"; notes+=("missing:/etc/restic/pass")
+    fi
+    if [[ "$(svc_state restic-backup.timer)" != "active" ]]; then
+      status="DEGRADED"; notes+=("backup-timer!=active")
+    fi
+    if [[ "$(svc_state restic-check.timer)" != "active" ]]; then
+      status="DEGRADED"; notes+=("check-timer!=active")
+    fi
+    if [[ ! -f /etc/restic/rclone.conf ]]; then
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("rclone.conf-not-uploaded")
+    fi
+  fi
+
+  local summary="restic_backup=${status}"
+  (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
+
+  write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
+  {
+    printf 'BACKUP_TIMER=%s\n' "$(svc_state restic-backup.timer)"
+    printf 'CHECK_TIMER=%s\n' "$(svc_state restic-check.timer)"
+    ls -la /etc/restic/pass /etc/restic/env /etc/restic/rclone.conf 2>&1 || true
+  } >> "$detail_file"
+
+  case "$status" in
+    PASS)        return 0 ;;
+    DEGRADED)    return 2 ;;
+    NOT_APPLIED) return 3 ;;
+    *)           return 1 ;;
+  esac
+}
+
+case "${1:-}" in
+  meta)   cmd_meta ;;
+  apply)  cmd_apply ;;
+  verify) cmd_verify "${2:?detail_file required}" ;;
+  *) err "Usage: $0 {meta|apply|verify <detail_file>}"; exit 2 ;;
+esac

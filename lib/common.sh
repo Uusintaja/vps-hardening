@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.0.0)
+# ==============================================================================
+
+# Guard against double-sourcing
+[[ -n "${_VPS_HARDEN_COMMON_LOADED:-}" ]] && return 0
+_VPS_HARDEN_COMMON_LOADED=1
+
+HARDEN_VERSION="v4.0.0"
+
+# Pure ASCII logging helpers
+info() { printf '[INFO] %s\n' "$*"; }
+ok()   { printf '[OK]   %s\n' "$*"; }
+warn() { printf '[WARN] %s\n' "$*" >&2; }
+err()  { printf '[ERROR] %s\n' "$*" >&2; }
+
+# safe_timeout: prevents timeout(1) from breaking script(1) PTY foreground pgrp
+safe_timeout() {
+  timeout --foreground "$@" </dev/null
+}
+
+# sanitize_stream: strips ANSI escapes and redacts URL credentials, webhook URLs,
+# Bearer tokens, and common key-value secrets.
+sanitize_stream() {
+  sed -E \
+    -e $'s/\x1b\\[[0-9;]*[a-zA-Z]//g' \
+    -e 's#(https?://)[^/@[:space:]]+:[^/@[:space:]]+@#\1***:***@#g' \
+    -e 's#https?://[^[:space:]"'"'"']*(webhook|hook|bot|token|key)[^[:space:]"'"'"']*#[REDACTED_URL]#Ig' \
+    -e 's#(Authorization[[:space:]]*:[[:space:]]*Bearer)[[:space:]]+[^[:space:]]+#\1 [REDACTED]#Ig' \
+    -e 's#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)"[^"]*"#\1"[REDACTED]"#Ig' \
+    -e 's#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)[^[:space:]"'"'"']+#\1[REDACTED]#Ig'
+}
+
+# tty_read: reads a line from /dev/tty when interactive, or stdin when piped/tested.
+# Usage: tty_read <varname> <prompt> [silent:0|1] [timeout_sec:0]
+tty_read() {
+  local __var="$1"
+  local __prompt="$2"
+  local __silent="${3:-0}"
+  local __timeout="${4:-0}"
+  local __val=""
+  local __rc=0
+  local -a __opts=(-r)
+
+  if [[ "$__silent" -eq 1 ]]; then
+    __opts+=(-s)
+  fi
+  if (( __timeout > 0 )); then
+    __opts+=(-t "$__timeout")
+  fi
+
+  if [[ -r /dev/tty && -w /dev/tty && "${HARDEN_FORCE_STDIN:-0}" -ne 1 ]]; then
+    printf '%s' "$__prompt" >/dev/tty
+    if read "${__opts[@]}" __val </dev/tty; then
+      __rc=0
+    else
+      __rc=$?
+    fi
+    if [[ "$__silent" -eq 1 ]]; then
+      printf '\n' >/dev/tty
+    fi
+  else
+    if read "${__opts[@]}" -p "$__prompt" __val; then
+      __rc=0
+    else
+      __rc=$?
+    fi
+    if [[ "$__silent" -eq 1 ]]; then
+      printf '\n'
+    fi
+  fi
+
+  printf -v "$__var" '%s' "$__val"
+  return "$__rc"
+}
+
+# tty_confirm: returns 0 (yes), 1 (no or timeout), 2 (EOF)
+tty_confirm() {
+  local prompt="${1:-Continue?}"
+  local timeout_sec="${2:-0}"
+  local ans=""
+  local rc=0
+  local full_prompt="${prompt} [y/N]: "
+  if (( timeout_sec > 0 )); then
+    full_prompt="${prompt} [y/N] (${timeout_sec}s timeout): "
+  fi
+
+  if tty_read ans "$full_prompt" 0 "$timeout_sec"; then
+    rc=0
+  else
+    rc=$?
+  fi
+
+  if (( rc != 0 )); then
+    if (( timeout_sec > 0 && rc > 128 )); then
+      warn "Confirmation timed out after ${timeout_sec}s; treating as No."
+      return 1
+    fi
+    err "Confirmation read failed (EOF): ${prompt}"
+    return 2
+  fi
+
+  if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# apt_retry: retries apt-get with backoff against transient 502/network errors
+apt_retry() {
+  local attempt=1
+  local max_attempts=3
+  local delay=5
+  while true; do
+    if DEBIAN_FRONTEND=noninteractive apt-get "$@"; then
+      return 0
+    fi
+    if (( attempt >= max_attempts )); then
+      err "apt-get $* failed after ${max_attempts} attempts."
+      return 1
+    fi
+    warn "apt-get $* failed (attempt ${attempt}/${max_attempts}); retrying in ${delay}s..."
+    sleep "$delay"
+    attempt=$((attempt + 1))
+    delay=$((delay * 2))
+  done
+}
+
+# svc_state: single-line systemd unit active state
+svc_state() {
+  local unit="$1"
+  local st=""
+  if command -v systemctl >/dev/null 2>&1; then
+    st="$(systemctl is-active "$unit" 2>/dev/null || true)"
+    st="${st%%$'\n'*}"
+  fi
+  printf '%s' "${st:-unknown}"
+}
+
+# probe_restic_repo: read-only Restic repo reachability probe (A10 fixed logic).
+# Returns:
+#   0  = reachable & initialized
+#   10 = reachable & uninitialized (ONLY rc=10 + explicit missing-repo message, no net/auth error)
+#   1  = unreachable / timeout / auth failure / error
+probe_restic_repo() {
+  local env_file="${1:-/etc/restic/env}"
+  local timeout_sec="${2:-15}"
+  local out=""
+  local rc=0
+
+  if out="$(safe_timeout "$timeout_sec" bash -c 'set -a && source "$1" && restic cat config' _ "$env_file" 2>&1 >/dev/null)"; then
+    return 0
+  else
+    rc=$?
+  fi
+
+  # Timeout or non-10 exit codes are ALWAYS failures
+  if (( rc == 124 || rc != 10 )); then
+    return 1
+  fi
+
+  # Explicit network/auth/cancel indicators are ALWAYS failures even if rc==10
+  if grep -qiE 'connection refused|dial tcp|401|403|unauthorized|forbidden|context canceled|i/o timeout|timed out|no such host|tls:' <<< "$out"; then
+    return 1
+  fi
+
+  # Only rc=10 with explicit repository-does-not-exist counts as uninitialized
+  if grep -qiE 'repository does not exist|config: no such file or directory' <<< "$out"; then
+    return 10
+  fi
+
+  return 1
+}
+
+# write_detail_header: helper for plugin verify detail files
+write_detail_header() {
+  local detail_file="$1"
+  local plugin_id="$2"
+  local status="$3"
+  local summary="$4"
+  (
+    umask 077
+    {
+      printf 'PLUGIN_ID=%s\n' "$plugin_id"
+      printf 'UTC=%s\n' "$(date -u +%FT%TZ)"
+      printf 'STATUS=%s\n' "$status"
+      printf 'SUMMARY=%s\n' "$summary"
+      printf '--- EVIDENCE ---\n'
+    } > "$detail_file"
+  )
+}

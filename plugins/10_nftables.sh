@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# plugins/10_nftables.sh - Batch 10 | required
+# Host nftables boundary (table inet host_fw, never flush ruleset) + 5m Gate 3
+# ==============================================================================
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+
+PLUGIN_ID="10_nftables"
+PLUGIN_BATCH="10"
+PLUGIN_CRITICALITY="required"
+PLUGIN_DESCRIPTION="Host nftables firewall (inet host_fw, no flush ruleset) with 5m rollback Gate 3"
+
+cmd_meta() {
+  cat <<EOF
+PLUGIN_ID=${PLUGIN_ID}
+PLUGIN_BATCH=${PLUGIN_BATCH}
+PLUGIN_CRITICALITY=${PLUGIN_CRITICALITY}
+PLUGIN_DESCRIPTION=${PLUGIN_DESCRIPTION}
+EOF
+}
+
+cmd_apply() {
+  # Guard against Document 2 chained-proxy ruleset overwrite
+  if [[ -f /etc/nftables.conf ]] && grep -q 'cn_ipv4' /etc/nftables.conf; then
+    err "Detected Document 2 proxy ruleset (cn_ipv4) in /etc/nftables.conf; refusing to overwrite."
+    exit 1
+  fi
+
+  systemctl disable --now ufw 2>/dev/null || true
+
+  local dhcpv6_rule=""
+  if [[ "${HARDEN_DHCPV6:-0}" -eq 1 ]]; then
+    dhcpv6_rule="        ip6 saddr fe80::/10 udp dport 546 accept"
+  fi
+
+  cat <<'EOF' > /etc/nftables.rollback.conf
+#!/usr/sbin/nft -f
+
+table inet host_fw
+delete table inet host_fw
+
+table inet host_fw {
+    chain input {
+        type filter hook input priority 0; policy drop;
+        iif "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+        meta l4proto { icmp, ipv6-icmp } accept
+        iifname { "docker0", "br-*" } udp dport 53 accept
+        iifname { "docker0", "br-*" } tcp dport 53 accept
+        tcp dport 22 accept
+    }
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+        ip daddr 169.254.169.254 reject
+        ip6 daddr fd00:ec2::254 reject
+        tcp dport 25 reject
+    }
+    chain output {
+        type filter hook output priority 0; policy accept;
+        ip daddr 169.254.169.254 reject
+        ip6 daddr fd00:ec2::254 reject
+        tcp dport 25 reject
+    }
+}
+EOF
+
+  cat <<EOF > /etc/nftables.conf
+#!/usr/sbin/nft -f
+
+# Rebuild only table inet host_fw; NEVER call flush ruleset (preserves Docker tables)
+table inet host_fw
+delete table inet host_fw
+
+table inet host_fw {
+    set ssh_ratelimit_v4 {
+        type ipv4_addr
+        flags dynamic, timeout
+        size 65536
+        timeout 2h
+    }
+
+    set ssh_ratelimit_v6 {
+        type ipv6_addr
+        flags dynamic, timeout
+        size 65536
+        timeout 2h
+    }
+
+    chain input {
+        type filter hook input priority 0; policy drop;
+
+        iif "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+
+        ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+        ip protocol icmp icmp type echo-request limit rate 5/second burst 5 packets accept
+
+        icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept
+        ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+        icmpv6 type echo-request limit rate 5/second burst 5 packets accept
+${dhcpv6_rule}
+
+        iifname { "docker0", "br-*" } udp dport 53 accept
+        iifname { "docker0", "br-*" } tcp dport 53 accept
+
+        tcp dport 22 ct state new add @ssh_ratelimit_v4 { ip saddr limit rate over 4/minute burst 6 packets } drop
+        tcp dport 22 ct state new add @ssh_ratelimit_v6 { ip6 saddr limit rate over 4/minute burst 6 packets } drop
+        tcp dport 22 accept
+    }
+
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+        ip daddr 169.254.169.254 reject
+        ip6 daddr fd00:ec2::254 reject
+        tcp dport 25 reject
+    }
+
+    chain output {
+        type filter hook output priority 0; policy accept;
+        ip daddr 169.254.169.254 reject
+        ip6 daddr fd00:ec2::254 reject
+        tcp dport 25 reject
+    }
+}
+EOF
+
+  nft -c -f /etc/nftables.rollback.conf
+  nft -c -f /etc/nftables.conf
+
+  # Arm 5-minute rollback timer BEFORE loading ruleset
+  systemctl stop nft-rollback.timer 2>/dev/null || true
+  systemctl reset-failed nft-rollback.timer nft-rollback.service 2>/dev/null || true
+  systemd-run --unit=nft-rollback --on-active=300s /usr/sbin/nft -f /etc/nftables.rollback.conf >/dev/null
+
+  nft -f /etc/nftables.conf
+
+  local t0_epoch t0_utc deadline confirmed=0
+  t0_epoch="$(date -u +%s)"
+  t0_utc="$(date -u +%FT%TZ)"
+  deadline=$(( t0_epoch + 240 ))
+
+  warn "[GATE 3] nftables loaded at ${t0_utc} (T0_EPOCH=${t0_epoch}); 5m rollback active, 240s confirm window."
+  warn "[GATE 3] This script does NOT test SSH automatically. Verify a NEW SSH login now before typing 'y'."
+
+  while true; do
+    local now_epoch rem_sec step_wait ans="" rc_read=0
+    now_epoch="$(date -u +%s)"
+    rem_sec=$(( deadline - now_epoch ))
+    if (( rem_sec <= 0 )); then
+      warn "[GATE 3] Confirmation timed out (240s); treating as cancelled."
+      break
+    fi
+    step_wait=$(( rem_sec < 15 ? rem_sec : 15 ))
+    if tty_read ans "[UTC $(date -u +%H:%M:%S) | ${rem_sec}s left] New SSH login succeeded? [y/N]: " 0 "$step_wait"; then
+      if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+        confirmed=1
+      fi
+      break
+    else
+      rc_read=$?
+      if (( rc_read <= 128 )); then
+        err "[GATE 3] Confirmation read hit EOF; treating as cancelled."
+        break
+      fi
+    fi
+  done
+
+  if [[ "$confirmed" -eq 1 ]]; then
+    systemctl stop nft-rollback.timer 2>/dev/null || true
+    systemctl enable --now nftables
+    cp -a /etc/nftables.conf /etc/nftables.rollback.conf
+    ok "nftables persisted and rollback anchor updated"
+  else
+    cp -a /etc/nftables.rollback.conf /etc/nftables.conf 2>/dev/null || true
+    err "Gate 3 not confirmed; synced /etc/nftables.conf to rollback anchor (5m rollback timer remains active)."
+    exit 1
+  fi
+}
+
+cmd_verify() {
+  local detail_file="$1"
+  local status="PASS"
+  local notes=()
+  local table_out=""
+
+  if [[ ! -f /etc/nftables.conf ]] || ! grep -q 'table inet host_fw' /etc/nftables.conf 2>/dev/null; then
+    status="NOT_APPLIED"
+    notes+=("missing:host_fw-config")
+  else
+    if command -v nft >/dev/null 2>&1; then
+      table_out="$(nft list table inet host_fw 2>/dev/null || true)"
+    fi
+    if [[ -z "$table_out" ]]; then
+      status="FAIL"; notes+=("table-not-loaded")
+    elif ! grep -q 'policy drop' <<< "$table_out"; then
+      status="FAIL"; notes+=("input-policy!=drop")
+    fi
+    if grep -q 'flush ruleset' /etc/nftables.conf 2>/dev/null; then
+      status="FAIL"; notes+=("forbidden:flush-ruleset")
+    fi
+    if [[ "$(svc_state nftables.service)" != "active" ]]; then
+      status="FAIL"; notes+=("nftables.service!=active")
+    fi
+  fi
+
+  local summary="nftables=${status}"
+  (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
+
+  write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
+  {
+    printf 'NFTABLES_SERVICE=%s\n' "$(svc_state nftables.service)"
+    printf '%s\n' "$table_out" | sed -n '1,40p'
+  } >> "$detail_file"
+
+  case "$status" in
+    PASS)        return 0 ;;
+    DEGRADED)    return 2 ;;
+    NOT_APPLIED) return 3 ;;
+    *)           return 1 ;;
+  esac
+}
+
+case "${1:-}" in
+  meta)   cmd_meta ;;
+  apply)  cmd_apply ;;
+  verify) cmd_verify "${2:?detail_file required}" ;;
+  *) err "Usage: $0 {meta|apply|verify <detail_file>}"; exit 2 ;;
+esac

@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# plugins/30_docker_engine.sh - Batch 30 | required
+# Docker Engine official repo (GPG fingerprint check) + hardened daemon.json
+# ==============================================================================
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+
+PLUGIN_ID="30_docker_engine"
+PLUGIN_BATCH="30"
+PLUGIN_CRITICALITY="required"
+PLUGIN_DESCRIPTION="Docker Engine official repo (GPG fpr verified) and hardened daemon.json"
+
+cmd_meta() {
+  cat <<EOF
+PLUGIN_ID=${PLUGIN_ID}
+PLUGIN_BATCH=${PLUGIN_BATCH}
+PLUGIN_CRITICALITY=${PLUGIN_CRITICALITY}
+PLUGIN_DESCRIPTION=${PLUGIN_DESCRIPTION}
+EOF
+}
+
+cmd_apply() {
+  # Fail-closed disk space precheck for / (>=1536 MiB) and /var (>=1024 MiB)
+  local root_mb var_mb
+  root_mb="$(df -Pm / 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  var_mb="$(df -Pm /var 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  if [[ ! "$root_mb" =~ ^[0-9]+$ ]] || (( root_mb < 1536 )); then
+    err "Insufficient free space on / (${root_mb:-unknown} MiB; need >= 1536 MiB)."
+    exit 1
+  fi
+  if [[ ! "$var_mb" =~ ^[0-9]+$ ]] || (( var_mb < 1024 )); then
+    err "Insufficient free space on /var (${var_mb:-unknown} MiB; need >= 1024 MiB)."
+    exit 1
+  fi
+
+  install -m 0755 -d /etc/apt/keyrings
+  safe_timeout 30 curl -fsSL --retry 3 --retry-delay 3 --max-time 20 \
+    https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+
+  local expected_fpr="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+  local actual_fpr
+  actual_fpr="$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc | awk -F: '/^fpr:/ {print $10; exit}')"
+  if [[ "$actual_fpr" != "$expected_fpr" ]]; then
+    err "Docker GPG fingerprint mismatch! expected=${expected_fpr} actual=${actual_fpr}"
+    exit 1
+  fi
+  ok "Docker GPG fingerprint verified"
+
+  # shellcheck disable=SC1091
+  source /etc/os-release
+  cat <<EOF > /etc/apt/sources.list.d/docker.sources
+Types: deb
+URIs: https://download.docker.com/linux/debian
+Suites: ${VERSION_CODENAME}
+Components: stable
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+
+  apt_retry update
+  apt_retry install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+  install -d -m 0755 /etc/docker
+  cat <<'EOF' > /etc/docker/daemon.json
+{
+  "bip": "172.17.0.1/16",
+  "default-address-pools": [
+    {
+      "base": "172.18.0.0/16",
+      "size": 24
+    }
+  ],
+  "dns": ["172.17.0.1"],
+  "ip": "127.0.0.1",
+  "default-network-opts": {
+    "bridge": {
+      "com.docker.network.bridge.host_binding_ipv4": "127.0.0.1"
+    }
+  },
+  "icc": false,
+  "userns-remap": "default",
+  "live-restore": true,
+  "no-new-privileges": true,
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}
+EOF
+  jq . /etc/docker/daemon.json >/dev/null
+  systemctl enable --now docker
+  systemctl restart docker
+
+  install -d -m 0750 /srv/compose /srv/data /srv/backups
+  info "Docker server version: $(docker version --format '{{.Server.Version}}')"
+  ok "Docker Engine hardened and service running"
+}
+
+cmd_verify() {
+  local detail_file="$1"
+  local status="PASS"
+  local notes=()
+  local dver="missing"
+
+  if [[ ! -f /etc/docker/daemon.json ]]; then
+    status="NOT_APPLIED"
+    notes+=("missing:daemon.json")
+  else
+    if [[ "$(svc_state docker.service)" != "active" ]]; then
+      status="FAIL"; notes+=("docker!=active")
+    fi
+    if ! jq -e '.icc == false and ."userns-remap" == "default" and ."no-new-privileges" == true and ."live-restore" == true and .ip == "127.0.0.1"' /etc/docker/daemon.json >/dev/null 2>&1; then
+      status="FAIL"; notes+=("daemon.json-flags-missing")
+    fi
+    if command -v docker >/dev/null 2>&1; then
+      dver="$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)"
+    fi
+  fi
+
+  local summary="docker=${status} (ver=${dver})"
+  (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
+
+  write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
+  {
+    printf 'DOCKER_SERVICE=%s\n' "$(svc_state docker.service)"
+    printf 'DOCKER_VERSION=%s\n' "$dver"
+    cat /etc/docker/daemon.json 2>/dev/null || true
+  } >> "$detail_file"
+
+  case "$status" in
+    PASS)        return 0 ;;
+    DEGRADED)    return 2 ;;
+    NOT_APPLIED) return 3 ;;
+    *)           return 1 ;;
+  esac
+}
+
+case "${1:-}" in
+  meta)   cmd_meta ;;
+  apply)  cmd_apply ;;
+  verify) cmd_verify "${2:?detail_file required}" ;;
+  *) err "Usage: $0 {meta|apply|verify <detail_file>}"; exit 2 ;;
+esac

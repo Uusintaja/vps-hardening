@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# plugins/40_alert_webhook.sh - Batch 40 | optional
+# 4-platform webhook alerts (ntfy/telegram/gotify/bark) + SSH login PAM hook
+# ==============================================================================
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+
+PLUGIN_ID="40_alert_webhook"
+PLUGIN_BATCH="40"
+PLUGIN_CRITICALITY="optional"
+PLUGIN_DESCRIPTION="Off-host webhook alerts (ntfy/telegram/gotify/bark) and SSH login PAM alert"
+
+cmd_meta() {
+  cat <<EOF
+PLUGIN_ID=${PLUGIN_ID}
+PLUGIN_BATCH=${PLUGIN_BATCH}
+PLUGIN_CRITICALITY=${PLUGIN_CRITICALITY}
+PLUGIN_DESCRIPTION=${PLUGIN_DESCRIPTION}
+EOF
+}
+
+cmd_apply() {
+  # PID-scoped temp/backup paths guarantee zero cross-process collision
+  local tmp_env="/etc/alert-webhook.env.tmp.$$"
+  local bak_env="/run/vps-harden-webhook.$$.bak"
+  local pending_commit=0
+
+  cleanup_webhook() {
+    local rc=$?
+    set +e
+    if [[ "$pending_commit" -eq 1 && -f "$bak_env" ]]; then
+      warn "Restoring previous /etc/alert-webhook.env after self-test/interrupt failure..."
+      (umask 077; cp -a "$bak_env" /etc/alert-webhook.env) 2>/dev/null || true
+    fi
+    rm -f "$tmp_env" "$bak_env" 2>/dev/null || true
+    return "$rc"
+  }
+  trap cleanup_webhook EXIT
+
+  local keep_existing=0
+  if [[ -s /etc/alert-webhook.env ]]; then
+    local existing_url=""
+    existing_url="$(bash -c 'source /etc/alert-webhook.env 2>/dev/null || true; printf "%s" "${WEBHOOK_URL:-}"' 2>/dev/null || true)"
+    if [[ "$existing_url" =~ ^https?://[^[:space:]]+$ ]]; then
+      info "Existing valid /etc/alert-webhook.env found (URL hidden); preserving."
+      keep_existing=1
+    else
+      warn "Existing /etc/alert-webhook.env has invalid URL; backing up and prompting for new config."
+      (umask 077; cp -a /etc/alert-webhook.env "$bak_env")
+    fi
+  fi
+
+  if [[ "$keep_existing" -eq 0 ]]; then
+    local mode="" url="" chat_id=""
+    while true; do
+      tty_read mode "Select alert platform [ntfy / telegram / gotify / bark]: " 0 0 || exit 2
+      case "$mode" in
+        ntfy|telegram|gotify|bark) break ;;
+        *) warn "Invalid choice. Enter ntfy, telegram, gotify, or bark." ;;
+      esac
+    done
+
+    while true; do
+      tty_read url "Paste private Webhook URL (hidden input, must start with https:// or http://): " 1 0 || exit 2
+      if [[ "$url" =~ ^https?://[^[:space:]]+$ ]]; then
+        break
+      fi
+      warn "Webhook URL must start with https:// or http:// with no whitespace."
+    done
+
+    if [[ "$mode" == "telegram" ]]; then
+      while true; do
+        tty_read chat_id "Enter TELEGRAM_CHAT_ID: " 0 0 || exit 2
+        [[ -n "$chat_id" ]] && break
+        warn "TELEGRAM_CHAT_ID cannot be empty."
+      done
+    fi
+
+    pending_commit=1
+    (
+      umask 077
+      printf 'WEBHOOK_MODE=%q\nWEBHOOK_URL=%q\nTELEGRAM_CHAT_ID=%q\n' \
+        "$mode" "$url" "$chat_id" > "$tmp_env"
+      mv -f "$tmp_env" /etc/alert-webhook.env
+    )
+  fi
+
+  cat <<'EOF' > /usr/local/sbin/vps-notify.sh
+#!/usr/bin/env bash
+set -euo pipefail
+source /etc/alert-webhook.env
+
+TITLE="${1:-VPS Alert}"
+TITLE="${TITLE//[$'\r\n']/ }"
+MSG="${2:-No detail provided}"
+MODE="${WEBHOOK_MODE:-ntfy}"
+
+ESC_URL="${WEBHOOK_URL//[$'\r\n']/}"
+ESC_URL="${ESC_URL//\\/\\\\}"
+ESC_URL="${ESC_URL//\"/\\\"}"
+
+case "$MODE" in
+  ntfy)
+    printf 'url = "%s"\n' "$ESC_URL" | \
+      /usr/bin/curl -fsSg --max-time 15 --config - -X POST \
+        -H "Content-Type: text/plain; charset=utf-8" \
+        -H "Title: ${TITLE}" \
+        --data-raw "$MSG" >/dev/null
+    ;;
+  telegram)
+    PAYLOAD="$(/usr/bin/jq -nc --arg cid "${TELEGRAM_CHAT_ID:?TELEGRAM_CHAT_ID missing}" --arg txt "[${TITLE}] ${MSG}" '{chat_id: $cid, text: $txt}')"
+    printf 'url = "%s"\n' "$ESC_URL" | \
+      /usr/bin/curl -fsSg --max-time 15 --config - -X POST \
+        -H "Content-Type: application/json" \
+        --data-raw "$PAYLOAD" >/dev/null
+    ;;
+  gotify)
+    PAYLOAD="$(/usr/bin/jq -nc --arg t "$TITLE" --arg m "$MSG" '{title: $t, message: $m, priority: 8}')"
+    printf 'url = "%s"\n' "$ESC_URL" | \
+      /usr/bin/curl -fsSg --max-time 15 --config - -X POST \
+        -H "Content-Type: application/json" \
+        --data-raw "$PAYLOAD" >/dev/null
+    ;;
+  bark)
+    PAYLOAD="$(/usr/bin/jq -nc --arg t "$TITLE" --arg b "$MSG" '{title: $t, body: $b}')"
+    printf 'url = "%s"\n' "$ESC_URL" | \
+      /usr/bin/curl -fsSg --max-time 15 --config - -X POST \
+        -H "Content-Type: application/json" \
+        --data-raw "$PAYLOAD" >/dev/null
+    ;;
+  *)
+    echo "ERROR: Unsupported WEBHOOK_MODE=${MODE}" >&2
+    exit 2
+    ;;
+esac
+EOF
+  chmod 0700 /usr/local/sbin/vps-notify.sh
+
+  info "Sending self-test webhook notification..."
+  if ! /usr/local/sbin/vps-notify.sh "VPS Self-Test on $(hostname)" "Alert pipeline verified at $(date -u +%FT%TZ)"; then
+    err "Webhook self-test delivery failed."
+    exit 1
+  fi
+  pending_commit=0
+
+  cat <<'EOF' > /etc/systemd/system/notify-failure@.service
+[Unit]
+Description=Failure Notification for %i
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vps-notify.sh "VPS Service Failure on %H" "systemd unit %i entered failed state."
+EOF
+
+  cat <<'EOF' > /usr/local/sbin/ssh-login-notify.sh
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${PAM_TYPE:-}" == "open_session" ]] || exit 0
+MSG="user=${PAM_USER:-unknown} from=${PAM_RHOST:-local} tty=${PAM_TTY:-unknown} at=$(date -u +%FT%TZ)"
+/usr/bin/systemd-run --no-block --quiet --collect \
+  /usr/local/sbin/vps-notify.sh "SSH Login on $(hostname)" "$MSG" >/dev/null 2>&1 || true
+exit 0
+EOF
+  chmod 0700 /usr/local/sbin/ssh-login-notify.sh
+
+  if [[ -f /etc/pam.d/sshd ]] && ! grep -q 'ssh-login-notify.sh' /etc/pam.d/sshd; then
+    echo 'session optional pam_exec.so /usr/local/sbin/ssh-login-notify.sh' >> /etc/pam.d/sshd
+  fi
+
+  systemctl daemon-reload
+  ok "Webhook alerting and SSH login PAM notification configured"
+}
+
+cmd_verify() {
+  local detail_file="$1"
+  local status="PASS"
+  local notes=()
+
+  if [[ ! -f /etc/alert-webhook.env || ! -x /usr/local/sbin/vps-notify.sh ]]; then
+    status="NOT_APPLIED"
+    notes+=("missing:webhook-env-or-script")
+  else
+    local perm
+    perm="$(stat -c '%a' /etc/alert-webhook.env 2>/dev/null || echo 777)"
+    if [[ "$perm" != "600" ]]; then
+      status="FAIL"; notes+=("env-mode=${perm}")
+    fi
+    if ! grep -q 'ssh-login-notify.sh' /etc/pam.d/sshd 2>/dev/null; then
+      status="DEGRADED"; notes+=("pam-hook-missing")
+    fi
+  fi
+
+  local summary="alert_webhook=${status}"
+  (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
+
+  write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
+  {
+    ls -la /etc/alert-webhook.env /usr/local/sbin/vps-notify.sh /usr/local/sbin/ssh-login-notify.sh 2>&1 || true
+  } >> "$detail_file"
+
+  case "$status" in
+    PASS)        return 0 ;;
+    DEGRADED)    return 2 ;;
+    NOT_APPLIED) return 3 ;;
+    *)           return 1 ;;
+  esac
+}
+
+case "${1:-}" in
+  meta)   cmd_meta ;;
+  apply)  cmd_apply ;;
+  verify) cmd_verify "${2:?detail_file required}" ;;
+  *) err "Usage: $0 {meta|apply|verify <detail_file>}"; exit 2 ;;
+esac
