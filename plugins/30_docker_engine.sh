@@ -38,7 +38,8 @@ cmd_apply() {
   fi
 
   install -m 0755 -d /etc/apt/keyrings
-  safe_timeout 30 curl -fsSL --retry 3 --retry-delay 3 --max-time 20 \
+  # Retry all transient TLS/connection-reset errors (curl: 35) cleanly (F-14)
+  safe_timeout 60 curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 10 --max-time 30 \
     https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
   chmod a+r /etc/apt/keyrings/docker.asc
 

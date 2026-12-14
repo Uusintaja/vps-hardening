@@ -37,6 +37,37 @@ cmd_apply() {
     dhcpv6_rule="        ip6 saddr fe80::/10 udp dport 546 accept"
   fi
 
+  # Configurable SSH rate limit (F-17): relaxed default 10/minute burst 15
+  local ssh_rate="${HARDEN_SSH_RATE_LIMIT:-10/minute}"
+  local ssh_burst="${HARDEN_SSH_BURST:-15}"
+  if [[ ! "$ssh_rate" =~ ^[0-9]+/(second|minute|hour)$ ]]; then
+    err "Invalid HARDEN_SSH_RATE_LIMIT='${ssh_rate}' (expected e.g. 10/minute)."
+    exit 1
+  fi
+  if [[ ! "$ssh_burst" =~ ^[0-9]+$ || "$ssh_burst" -lt 1 ]]; then
+    err "Invalid HARDEN_SSH_BURST='${ssh_burst}' (expected positive integer)."
+    exit 1
+  fi
+
+  # Optional SSH allowlist bypassing rate-limit meter (F-17)
+  local ssh_allow_rules=""
+  if [[ -n "${HARDEN_SSH_ALLOWLIST:-}" ]]; then
+    local entry
+    IFS=',' read -r -a allow_arr <<< "$HARDEN_SSH_ALLOWLIST"
+    for entry in "${allow_arr[@]}"; do
+      entry="${entry//[[:space:]]/}"
+      [[ -z "$entry" ]] && continue
+      if [[ "$entry" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]{1,2})?$ ]]; then
+        ssh_allow_rules="${ssh_allow_rules}        ip saddr ${entry} tcp dport 22 accept"$'\n'
+      elif [[ "$entry" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ && "$entry" == *:* ]]; then
+        ssh_allow_rules="${ssh_allow_rules}        ip6 saddr ${entry} tcp dport 22 accept"$'\n'
+      else
+        err "Invalid entry in HARDEN_SSH_ALLOWLIST: '${entry}'"
+        exit 1
+      fi
+    done
+  fi
+
   cat <<'EOF' > /etc/nftables.rollback.conf
 #!/usr/sbin/nft -f
 
@@ -109,8 +140,8 @@ ${dhcpv6_rule}
         iifname { "docker0", "br-*" } udp dport 53 accept
         iifname { "docker0", "br-*" } tcp dport 53 accept
 
-        tcp dport 22 ct state new add @ssh_ratelimit_v4 { ip saddr limit rate over 4/minute burst 6 packets } drop
-        tcp dport 22 ct state new add @ssh_ratelimit_v6 { ip6 saddr limit rate over 4/minute burst 6 packets } drop
+${ssh_allow_rules}        tcp dport 22 ct state new add @ssh_ratelimit_v4 { ip saddr limit rate over ${ssh_rate} burst ${ssh_burst} packets } drop
+        tcp dport 22 ct state new add @ssh_ratelimit_v6 { ip6 saddr limit rate over ${ssh_rate} burst ${ssh_burst} packets } drop
         tcp dport 22 accept
     }
 
@@ -187,7 +218,7 @@ cmd_verify() {
   local detail_file="$1"
   local status="PASS"
   local notes=()
-  local table_out=""
+  local table_out="" input_chain=""
 
   if [[ ! -f /etc/nftables.conf ]] || ! grep -q 'table inet host_fw' /etc/nftables.conf 2>/dev/null; then
     status="NOT_APPLIED"
@@ -195,13 +226,15 @@ cmd_verify() {
   else
     if command -v nft >/dev/null 2>&1; then
       table_out="$(nft list table inet host_fw 2>/dev/null || true)"
+      input_chain="$(nft list chain inet host_fw input 2>/dev/null || true)"
     fi
     if [[ -z "$table_out" ]]; then
       status="FAIL"; notes+=("table-not-loaded")
-    elif ! grep -q 'policy drop' <<< "$table_out"; then
+    elif ! grep -q 'policy drop' <<< "$input_chain"; then
       status="FAIL"; notes+=("input-policy!=drop")
     fi
-    if grep -q 'flush ruleset' /etc/nftables.conf 2>/dev/null; then
+    # Strip comments before checking for forbidden 'flush ruleset' directive (F-01)
+    if sed 's/#.*//' /etc/nftables.conf 2>/dev/null | grep -Eq '(^|[[:space:]])flush[[:space:]]+ruleset([[:space:]]|$)'; then
       status="FAIL"; notes+=("forbidden:flush-ruleset")
     fi
     if [[ "$(svc_state nftables.service)" != "active" ]]; then

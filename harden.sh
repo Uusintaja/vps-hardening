@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# harden.sh (v4.0.2) - Thin Orchestrator for Plugin-Based VPS Hardening System
+# harden.sh (v4.1.0) - Thin Orchestrator for Plugin-Based VPS Hardening System
 # Pure ASCII English CLI | Subprocess Plugin Isolation | Independent Verify
 # ==============================================================================
 set -Eeuo pipefail
@@ -36,6 +36,7 @@ Commands:
   verify    Run independent read-only live verification (writes isolated evidence bundle only)
   status    Show saved plugin execution states and latest run summaries (zero disk writes, no lock)
   list      List all discovered plugins with batch and criticality metadata (zero disk writes, no lock)
+  netcheck  Run read-only network preflight (HTTPS repos, DoT TCP/853, NTS TCP/4460, proxy)
 
 Options for 'apply':
   --batch <NN>      Run only plugins in numeric batch NN (e.g. 00, 10, 20, 30, 40)
@@ -46,6 +47,14 @@ Options for 'apply':
 Options for 'verify':
   --strict          Final sign-off gate: required NOT_APPLIED -> FAIL (rc=1); required DEGRADED -> rc=2
   --only <id>       Verify only a single plugin by PLUGIN_ID
+
+Network / Tuning Environment Variables:
+  HARDEN_HTTP_PROXY / HARDEN_HTTPS_PROXY / HARDEN_NO_PROXY   Proxy propagated to apt/curl/rclone
+  HARDEN_DOT_UPSTREAMS       Comma-separated ip@port#sni list for Unbound DoT (default: Quad9+CF)
+  HARDEN_RESTIC_TIMEOUT      Restic repo probe timeout in seconds (default: 30)
+  HARDEN_RESTIC_INIT=1       Non-interactive approval for initial 'restic init'
+  HARDEN_SSH_ALLOWLIST       Comma-separated IPs/CIDRs exempt from SSH rate limit
+  HARDEN_REBOOT_TIME         Daily off-peak reboot window HH:MM (default: 04:30)
 
 General:
   -h, --help        Show this help
@@ -134,6 +143,89 @@ cmd_list() {
     [[ -z "$pid" ]] && continue
     printf '%-6s %-26s %-10s %s\n' "$batch" "$pid" "$crit" "$desc"
   done <<< "$plugins_tsv"
+}
+
+cmd_netcheck() {
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    usage
+    return 0
+  fi
+  if (( $# > 0 )); then
+    err "Unknown netcheck option: $1"
+    return 2
+  fi
+
+  local https_fail=0
+  local dot_ok=0
+  local dot_total=0
+  local nts_ok=0
+
+  printf '=== VPS Hardening Network Preflight (%s) ===\n' "$HARDEN_VERSION"
+  if [[ -n "${http_proxy:-}" || -n "${https_proxy:-}" ]]; then
+    printf 'PROXY_HTTP=%s\n' "$(printf '%s' "${http_proxy:-unset}" | sanitize_stream)"
+    printf 'PROXY_HTTPS=%s\n' "$(printf '%s' "${https_proxy:-unset}" | sanitize_stream)"
+    printf 'NO_PROXY=%s\n' "${no_proxy:-unset}"
+  else
+    printf 'PROXY=direct (set HARDEN_HTTP_PROXY / HARDEN_HTTPS_PROXY if behind proxy)\n'
+  fi
+
+  # 1. HTTPS repository endpoints
+  if command -v curl >/dev/null 2>&1; then
+    local name url
+    for pair in \
+      "debian-repo|https://deb.debian.org/debian/dists/trixie/Release" \
+      "docker-gpg|https://download.docker.com/linux/debian/gpg"; do
+      name="${pair%%|*}"
+      url="${pair#*|}"
+      if safe_timeout 15 curl -fsSI --connect-timeout 8 --max-time 12 "$url" >/dev/null 2>&1; then
+        ok "HTTPS ${name} reachable (${url})"
+      else
+        warn "HTTPS ${name} UNREACHABLE (${url})"
+        https_fail=$((https_fail + 1))
+      fi
+    done
+  else
+    warn "curl not installed; skipping HTTPS repo reachability checks."
+    https_fail=$((https_fail + 1))
+  fi
+
+  # 2. DoT TCP/853 reachability (respects HARDEN_DOT_UPSTREAMS)
+  local upstreams_csv="${HARDEN_DOT_UPSTREAMS:-9.9.9.9@853#dns.quad9.net,1.1.1.1@853#cloudflare-dns.com}"
+  local entry hostport host port
+  IFS=',' read -r -a dot_arr <<< "$upstreams_csv"
+  for entry in "${dot_arr[@]}"; do
+    entry="${entry//[[:space:]]/}"
+    [[ -z "$entry" ]] && continue
+    dot_total=$((dot_total + 1))
+    hostport="${entry%%#*}"
+    host="${hostport%%@*}"
+    port="${hostport#*@}"
+    [[ "$port" == "$hostport" || -z "$port" ]] && port="853"
+    if safe_timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null; then
+      ok "DoT TCP/${port} reachable (${entry})"
+      dot_ok=$((dot_ok + 1))
+    else
+      warn "DoT TCP/${port} BLOCKED or timed out (${entry})"
+    fi
+  done
+
+  # 3. Chrony NTS-KE TCP/4460 reachability
+  if safe_timeout 5 bash -c 'exec 3<>"/dev/tcp/time.cloudflare.com/4460"' 2>/dev/null; then
+    ok "NTS-KE TCP/4460 reachable (time.cloudflare.com:4460)"
+    nts_ok=1
+  else
+    warn "NTS-KE TCP/4460 BLOCKED or timed out (time.cloudflare.com:4460)"
+  fi
+
+  printf 'NETCHECK_SUMMARY: https_fail=%d dot_ok=%d/%d nts_ok=%d\n' "$https_fail" "$dot_ok" "$dot_total" "$nts_ok"
+  if (( dot_ok == 0 )); then
+    warn "Hint: All DoT TCP/853 upstreams failed. 20_unbound_dot will fail until TCP/853 is reachable or HARDEN_DOT_UPSTREAMS is set to a reachable DoT server."
+  fi
+  if (( https_fail > 0 )); then
+    warn "Hint: HTTPS repos failed. Export HARDEN_HTTP_PROXY and HARDEN_HTTPS_PROXY if this host requires a proxy."
+    return 1
+  fi
+  return 0
 }
 
 cmd_status() {
@@ -253,7 +345,7 @@ cmd_verify() {
   local -a human_req_rows=()
   local -a human_opt_rows=()
 
-  while IFS=$'\t' read -r batch fname fpath pid crit desc; do
+  while IFS=$'\t' read -r -u 3 batch fname fpath pid crit desc; do
     [[ -z "$pid" ]] && continue
     if [[ -n "$only_id" && "$pid" != "$only_id" ]]; then
       continue
@@ -313,7 +405,7 @@ cmd_verify() {
       esac
       human_opt_rows+=("$(printf '  %-24s %-11s %s' "$pid" "$vstatus" "$vsummary")")
     fi
-  done <<< "$plugins_tsv"
+  done 3<<< "$plugins_tsv"
 
   if [[ -n "$only_id" && "$matched" -eq 0 ]]; then
     err "Plugin not found: ${only_id}"
@@ -530,7 +622,8 @@ cmd_apply() {
   local batch00_ran=0
   local prev_batch=""
 
-  while IFS=$'\t' read -r batch fname fpath pid crit desc; do
+  # Read plugin manifest via FD 3 so child plugins preserve real stdin (F-05)
+  while IFS=$'\t' read -r -u 3 batch fname fpath pid crit desc; do
     [[ -z "$pid" ]] && continue
     [[ -n "$filter_batch" && "$batch" != "$filter_batch" ]] && continue
     [[ -n "$only_id" && "$pid" != "$only_id" ]] && continue
@@ -629,7 +722,7 @@ cmd_apply() {
         warn "[Batch ${batch}] ${pid} (optional) FAILED (rc=${prc}, ${elapsed}s); continuing in degraded mode. See ${clean_log}"
       fi
     fi
-  done <<< "$plugins_tsv"
+  done 3<<< "$plugins_tsv"
 
   if [[ "$matched" -eq 0 ]]; then
     err "No plugins matched the requested filter."
@@ -651,10 +744,11 @@ cmd_apply() {
 }
 
 case "${1:-}" in
-  apply)  shift; cmd_apply "$@" ;;
-  verify) shift; cmd_verify "$@" ;;
-  status) shift; cmd_status "$@" ;;
-  list)   shift; cmd_list "$@" ;;
+  apply)    shift; cmd_apply "$@" ;;
+  verify)   shift; cmd_verify "$@" ;;
+  status)   shift; cmd_status "$@" ;;
+  list)     shift; cmd_list "$@" ;;
+  netcheck) shift; cmd_netcheck "$@" ;;
   -h|--help|"") usage; exit 0 ;;
   *) err "Unknown command: $1"; usage; exit 2 ;;
 esac

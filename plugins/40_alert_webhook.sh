@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # plugins/40_alert_webhook.sh - Batch 40 | optional
-# 4-platform webhook alerts (ntfy/telegram/gotify/bark) + SSH login PAM hook
+# 4-platform webhook alerts (ntfy/telegram/gotify/bark), SSH login PAM hook,
+# and post-reboot boot-health notification.
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -12,7 +13,12 @@ source "${SCRIPT_DIR}/lib/common.sh"
 PLUGIN_ID="40_alert_webhook"
 PLUGIN_BATCH="40"
 PLUGIN_CRITICALITY="optional"
-PLUGIN_DESCRIPTION="Off-host webhook alerts (ntfy/telegram/gotify/bark) and SSH login PAM alert"
+PLUGIN_DESCRIPTION="Off-host webhook alerts (ntfy/telegram/gotify/bark), SSH PAM and boot-health notify"
+
+# Script-scope state variables for EXIT trap safety under set -u (F-04)
+TMP_ENV="/etc/alert-webhook.env.tmp.$$"
+BAK_ENV="/run/vps-harden-webhook.$$.bak"
+PENDING_COMMIT=0
 
 cmd_meta() {
   cat <<EOF
@@ -23,22 +29,18 @@ PLUGIN_DESCRIPTION=${PLUGIN_DESCRIPTION}
 EOF
 }
 
-cmd_apply() {
-  # PID-scoped temp/backup paths guarantee zero cross-process collision
-  local tmp_env="/etc/alert-webhook.env.tmp.$$"
-  local bak_env="/run/vps-harden-webhook.$$.bak"
-  local pending_commit=0
+cleanup_webhook() {
+  local rc=$?
+  set +e
+  if [[ "${PENDING_COMMIT:-0}" -eq 1 && -f "${BAK_ENV:-}" ]]; then
+    warn "Restoring previous /etc/alert-webhook.env after self-test/interrupt failure..."
+    (umask 077; cp -a "$BAK_ENV" /etc/alert-webhook.env) 2>/dev/null || true
+  fi
+  rm -f "${TMP_ENV:-}" "${BAK_ENV:-}" 2>/dev/null || true
+  return "$rc"
+}
 
-  cleanup_webhook() {
-    local rc=$?
-    set +e
-    if [[ "$pending_commit" -eq 1 && -f "$bak_env" ]]; then
-      warn "Restoring previous /etc/alert-webhook.env after self-test/interrupt failure..."
-      (umask 077; cp -a "$bak_env" /etc/alert-webhook.env) 2>/dev/null || true
-    fi
-    rm -f "$tmp_env" "$bak_env" 2>/dev/null || true
-    return "$rc"
-  }
+cmd_apply() {
   trap cleanup_webhook EXIT
 
   local keep_existing=0
@@ -50,7 +52,7 @@ cmd_apply() {
       keep_existing=1
     else
       warn "Existing /etc/alert-webhook.env has invalid URL; backing up and prompting for new config."
-      (umask 077; cp -a /etc/alert-webhook.env "$bak_env")
+      (umask 077; cp -a /etc/alert-webhook.env "$BAK_ENV")
     fi
   fi
 
@@ -80,12 +82,12 @@ cmd_apply() {
       done
     fi
 
-    pending_commit=1
+    PENDING_COMMIT=1
     (
       umask 077
       printf 'WEBHOOK_MODE=%q\nWEBHOOK_URL=%q\nTELEGRAM_CHAT_ID=%q\n' \
-        "$mode" "$url" "$chat_id" > "$tmp_env"
-      mv -f "$tmp_env" /etc/alert-webhook.env
+        "$mode" "$url" "$chat_id" > "$TMP_ENV"
+      mv -f "$TMP_ENV" /etc/alert-webhook.env
     )
   fi
 
@@ -145,7 +147,7 @@ EOF
     err "Webhook self-test delivery failed."
     exit 1
   fi
-  pending_commit=0
+  PENDING_COMMIT=0
 
   cat <<'EOF' > /etc/systemd/system/notify-failure@.service
 [Unit]
@@ -170,8 +172,41 @@ EOF
     echo 'session optional pam_exec.so /usr/local/sbin/ssh-login-notify.sh' >> /etc/pam.d/sshd
   fi
 
+  # Post-reboot boot-health notification (best-effort, non-blocking)
+  cat <<'EOF' > /usr/local/sbin/harden-boot-notify.sh
+#!/usr/bin/env bash
+set -euo pipefail
+[[ -x /usr/local/sbin/vps-notify.sh ]] || exit 0
+
+st() {
+  local s
+  s="$(systemctl is-active "$1" 2>/dev/null || true)"
+  printf '%s' "${s%%$'\n'*}"
+}
+
+FAILED_CNT="$(systemctl --failed --no-legend --no-pager 2>/dev/null | wc -l | tr -d ' ')"
+MSG="kernel=$(uname -r) nft=$(st nftables.service) ssh=$(st ssh.service) unbound=$(st unbound.service) docker=$(st docker.service) failed_units=${FAILED_CNT} at=$(date -u +%FT%TZ)"
+/usr/local/sbin/vps-notify.sh "VPS Boot Health on $(hostname)" "$MSG" >/dev/null 2>&1 || true
+exit 0
+EOF
+  chmod 0700 /usr/local/sbin/harden-boot-notify.sh
+
+  cat <<'EOF' > /etc/systemd/system/harden-boot-notify.service
+[Unit]
+Description=Post-Reboot Boot Health Webhook Notification
+After=network-online.target nftables.service ssh.service unbound.service
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 20
+ExecStart=/usr/local/sbin/harden-boot-notify.sh
+[Install]
+WantedBy=multi-user.target
+EOF
+
   systemctl daemon-reload
-  ok "Webhook alerting and SSH login PAM notification configured"
+  systemctl enable harden-boot-notify.service
+  ok "Webhook alerting, SSH login PAM hook, and post-reboot health notification configured"
 }
 
 cmd_verify() {
@@ -189,7 +224,12 @@ cmd_verify() {
       status="FAIL"; notes+=("env-mode=${perm}")
     fi
     if ! grep -q 'ssh-login-notify.sh' /etc/pam.d/sshd 2>/dev/null; then
-      status="DEGRADED"; notes+=("pam-hook-missing")
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("pam-hook-missing")
+    fi
+    if command -v systemctl >/dev/null 2>&1 && ! systemctl is-enabled --quiet harden-boot-notify.service 2>/dev/null; then
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("boot-notify-not-enabled")
     fi
   fi
 
@@ -198,7 +238,8 @@ cmd_verify() {
 
   write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
   {
-    ls -la /etc/alert-webhook.env /usr/local/sbin/vps-notify.sh /usr/local/sbin/ssh-login-notify.sh 2>&1 || true
+    ls -la /etc/alert-webhook.env /usr/local/sbin/vps-notify.sh /usr/local/sbin/ssh-login-notify.sh /usr/local/sbin/harden-boot-notify.sh 2>&1 || true
+    printf 'BOOT_NOTIFY_ENABLED=%s\n' "$(systemctl is-enabled harden-boot-notify.service 2>/dev/null || echo unknown)"
   } >> "$detail_file"
 
   case "$status" in

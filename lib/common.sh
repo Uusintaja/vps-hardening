@@ -1,19 +1,48 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.0.2)
+# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.1.0)
 # ==============================================================================
 
 # Guard against double-sourcing
 [[ -n "${_VPS_HARDEN_COMMON_LOADED:-}" ]] && return 0
 _VPS_HARDEN_COMMON_LOADED=1
 
-HARDEN_VERSION="v4.0.2"
+HARDEN_VERSION="v4.1.0"
 
 # Pure ASCII logging helpers
 info() { printf '[INFO] %s\n' "$*"; }
 ok()   { printf '[OK]   %s\n' "$*"; }
 warn() { printf '[WARN] %s\n' "$*" >&2; }
 err()  { printf '[ERROR] %s\n' "$*" >&2; }
+
+# harden_export_proxy_env: propagates explicit HARDEN_*_PROXY settings to standard
+# proxy env vars while guaranteeing loopback addresses stay in NO_PROXY.
+harden_export_proxy_env() {
+  local has_proxy=0
+  if [[ -n "${HARDEN_HTTP_PROXY:-}" ]]; then
+    export http_proxy="$HARDEN_HTTP_PROXY"
+    export HTTP_PROXY="$HARDEN_HTTP_PROXY"
+    has_proxy=1
+  fi
+  if [[ -n "${HARDEN_HTTPS_PROXY:-}" ]]; then
+    export https_proxy="$HARDEN_HTTPS_PROXY"
+    export HTTPS_PROXY="$HARDEN_HTTPS_PROXY"
+    has_proxy=1
+  fi
+  if [[ -n "${HARDEN_NO_PROXY:-}" || "$has_proxy" -eq 1 ]]; then
+    local base_np="${HARDEN_NO_PROXY:-${NO_PROXY:-${no_proxy:-}}}"
+    local item
+    for item in 127.0.0.1 localhost ::1; do
+      if [[ ",${base_np}," != *",${item},"* ]]; then
+        base_np="${base_np:+${base_np},}${item}"
+      fi
+    done
+    export no_proxy="$base_np"
+    export NO_PROXY="$base_np"
+  fi
+}
+
+harden_export_proxy_env
 
 # safe_timeout: prevents timeout(1) from breaking script(1) PTY foreground pgrp
 safe_timeout() {
@@ -37,7 +66,7 @@ validate_admin_username() {
 sanitize_stream() {
   sed -E \
     -e $'s/\x1b\\[[0-9;]*[a-zA-Z]//g' \
-    -e 's#(https?://)[^/@[:space:]]+:[^/@[:space:]]+@#\1***:***@#g' \
+    -e 's#((https?|socks5h?)://)[^/@[:space:]]+:[^/@[:space:]]+@#\1***:***@#g' \
     -e 's#https?://[^[:space:]"'"'"']*(webhook|hook|bot|token|key)[^[:space:]"'"'"']*#[REDACTED_URL]#Ig' \
     -e 's#(Authorization[[:space:]]*:[[:space:]]*Bearer)[[:space:]]+[^[:space:]]+#\1 [REDACTED]#Ig' \
     -e 's#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)"[^"]*"#\1"[REDACTED]"#Ig' \
@@ -124,8 +153,15 @@ apt_retry() {
   local attempt=1
   local max_attempts=3
   local delay=5
+  local -a apt_opts=()
+  if [[ -n "${http_proxy:-}" ]]; then
+    apt_opts+=(-o "Acquire::http::Proxy=${http_proxy}")
+  fi
+  if [[ -n "${https_proxy:-}" ]]; then
+    apt_opts+=(-o "Acquire::https::Proxy=${https_proxy}")
+  fi
   while true; do
-    if DEBIAN_FRONTEND=noninteractive apt-get "$@"; then
+    if DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" "$@"; then
       return 0
     fi
     if (( attempt >= max_attempts )); then
@@ -150,18 +186,18 @@ svc_state() {
   printf '%s' "${st:-unknown}"
 }
 
-# probe_restic_repo: read-only Restic repo reachability probe (A10 fixed logic).
+# probe_restic_repo: read-only Restic repo reachability probe (A10 fixed logic + --no-lock).
 # Returns:
 #   0  = reachable & initialized
 #   10 = reachable & uninitialized (ONLY rc=10 + explicit missing-repo message, no net/auth error)
 #   1  = unreachable / timeout / auth failure / error
 probe_restic_repo() {
   local env_file="${1:-/etc/restic/env}"
-  local timeout_sec="${2:-15}"
+  local timeout_sec="${2:-${HARDEN_RESTIC_TIMEOUT:-30}}"
   local out=""
   local rc=0
 
-  if out="$(safe_timeout "$timeout_sec" bash -c 'set -a && source "$1" && restic --no-cache cat config' _ "$env_file" 2>&1 >/dev/null)"; then
+  if out="$(safe_timeout "$timeout_sec" bash -c 'set -a && source "$1" && restic --no-cache --no-lock cat config' _ "$env_file" 2>&1 >/dev/null)"; then
     return 0
   else
     rc=$?

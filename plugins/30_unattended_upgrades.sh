@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # plugins/30_unattended_upgrades.sh - Batch 30 | required
-# Unattended security upgrades, APT health check hook, journald retention limits
+# Unattended security upgrades, mandatory off-peak auto-reboot with Restic
+# collision guard, fast 30s stop timeout, APT health hook, and journald limits.
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -12,7 +13,7 @@ source "${SCRIPT_DIR}/lib/common.sh"
 PLUGIN_ID="30_unattended_upgrades"
 PLUGIN_BATCH="30"
 PLUGIN_CRITICALITY="required"
-PLUGIN_DESCRIPTION="Automatic security upgrades, Docker origin, APT health hook, journald limits"
+PLUGIN_DESCRIPTION="Automatic security upgrades, mandatory windowed reboot + guard, journald limits"
 
 cmd_meta() {
   cat <<EOF
@@ -23,24 +24,102 @@ PLUGIN_DESCRIPTION=${PLUGIN_DESCRIPTION}
 EOF
 }
 
+calc_guard_time() {
+  local hhmm="$1"
+  local hh="${hhmm%%:*}"
+  local mm="${hhmm#*:}"
+  local total=$(( 10#${hh} * 60 + 10#${mm} - 5 ))
+  if (( total < 0 )); then
+    total=$(( total + 1440 ))
+  fi
+  printf '%02d:%02d' "$(( total / 60 ))" "$(( total % 60 ))"
+}
+
 cmd_apply() {
+  local reboot_time="${HARDEN_REBOOT_TIME:-04:30}"
+  if [[ ! "$reboot_time" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+    err "Invalid HARDEN_REBOOT_TIME='${reboot_time}' (expected 24h HH:MM, e.g. 04:30)."
+    exit 1
+  fi
+  local guard_time
+  guard_time="$(calc_guard_time "$reboot_time")"
+
   cat <<'EOF' > /etc/apt/apt.conf.d/20auto-upgrades
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 APT::Periodic::AutocleanInterval "7";
 EOF
 
-  cat <<'EOF' > /etc/apt/apt.conf.d/51-custom-reboot
+  # Security-first policy: off-peak automatic reboot is mandatory (no disable toggle).
+  cat <<EOF > /etc/apt/apt.conf.d/51-custom-reboot
 Unattended-Upgrade::Automatic-Reboot "true";
 Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
-Unattended-Upgrade::Automatic-Reboot-Time "04:30";
+Unattended-Upgrade::Automatic-Reboot-Time "${reboot_time}";
 Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 EOF
 
   cat <<'EOF' > /etc/apt/apt.conf.d/52-docker-origin
 Unattended-Upgrade::Origins-Pattern {
     "origin=Docker,label=Docker CE";
 };
+EOF
+
+  # Fast shutdown/reboot: cap systemd service stop wait to 30s (vs default 90s)
+  install -d -m 0755 /etc/systemd/system.conf.d
+  cat <<'EOF' > /etc/systemd/system.conf.d/90-harden-fast-reboot.conf
+[Manager]
+DefaultTimeoutStopSec=30s
+EOF
+
+  # Reboot guard: runs 5m before reboot window to defer if Restic backup is active
+  # and emit a best-effort pre-reboot webhook notice.
+  cat <<'EOF' > /usr/local/sbin/harden-reboot-guard.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+[[ -f /var/run/reboot-required ]] || exit 0
+
+notify_if_present() {
+  if [[ -x /usr/local/sbin/vps-notify.sh ]]; then
+    /usr/local/sbin/vps-notify.sh "$1" "$2" || true
+  fi
+}
+
+PKGS="unknown"
+if [[ -r /var/run/reboot-required.pkgs ]]; then
+  PKGS="$(tr '\n' ' ' < /var/run/reboot-required.pkgs | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//' | cut -c1-200)"
+  PKGS="${PKGS:-unknown}"
+fi
+
+if systemctl is-active --quiet restic-backup.service 2>/dev/null || systemctl is-active --quiet restic-check.service 2>/dev/null; then
+  /usr/sbin/shutdown -c >/dev/null 2>&1 || true
+  notify_if_present "Reboot Deferred on $(hostname)" "Active Restic job detected; cancelled pending reboot (pkgs: ${PKGS})."
+  exit 0
+fi
+
+notify_if_present "Scheduled Reboot Pending on $(hostname)" "Unattended reboot window approaching (pkgs: ${PKGS})."
+exit 0
+EOF
+  chmod 0700 /usr/local/sbin/harden-reboot-guard.sh
+
+  cat <<'EOF' > /etc/systemd/system/harden-reboot-guard.service
+[Unit]
+Description=Pre-reboot Restic collision guard and webhook notifier
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/harden-reboot-guard.sh
+EOF
+
+  cat <<EOF > /etc/systemd/system/harden-reboot-guard.timer
+[Unit]
+Description=Daily Pre-Reboot Guard at ${guard_time}
+[Timer]
+OnCalendar=*-*-* ${guard_time}:00
+Persistent=false
+[Install]
+WantedBy=timers.target
 EOF
 
   cat <<'EOF' > /usr/local/sbin/check-apt-upgrade.sh
@@ -88,9 +167,9 @@ SystemMaxFileSize=50M
 EOF
 
   systemctl daemon-reload
-  systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+  systemctl enable --now apt-daily.timer apt-daily-upgrade.timer harden-reboot-guard.timer
   systemctl restart systemd-journald
-  ok "Unattended upgrades and journald retention limits configured"
+  ok "Unattended upgrades, mandatory reboot window (${reboot_time}), guard (${guard_time}), and journald limits configured"
 }
 
 cmd_verify() {
@@ -109,11 +188,19 @@ cmd_verify() {
     if [[ ! -f /etc/apt/apt.conf.d/52-docker-origin ]]; then
       status="FAIL"; notes+=("missing:52-docker-origin")
     fi
+    if [[ ! -f /etc/systemd/system.conf.d/90-harden-fast-reboot.conf ]]; then
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("missing:90-harden-fast-reboot.conf")
+    fi
     if [[ "$(svc_state apt-daily.timer)" != "active" ]]; then
       status="FAIL"; notes+=("apt-daily.timer!=active")
     fi
     if [[ "$(svc_state apt-daily-upgrade.timer)" != "active" ]]; then
       status="FAIL"; notes+=("apt-daily-upgrade.timer!=active")
+    fi
+    if [[ "$(svc_state harden-reboot-guard.timer)" != "active" ]]; then
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("reboot-guard.timer!=active")
     fi
     # Strictly read-only effective APT config check (zero stamp/log/lock writes)
     if command -v apt-config >/dev/null 2>&1; then
@@ -124,6 +211,9 @@ cmd_verify() {
         fi
         if ! grep -q '^Unattended-Upgrade::Automatic-Reboot "true";' <<< "$apt_cfg_dump"; then
           status="FAIL"; notes+=("apt-config:auto-reboot!=true")
+        fi
+        if ! grep -Eq 'Debian-Security|codename=.*-security' <<< "$apt_cfg_dump"; then
+          status="FAIL"; notes+=("apt-config:debian-security-origin-missing")
         fi
         if ! grep -q 'origin=Docker,label=Docker CE' <<< "$apt_cfg_dump"; then
           status="FAIL"; notes+=("apt-config:docker-origin-missing")
@@ -142,10 +232,12 @@ cmd_verify() {
   {
     printf 'APT_DAILY_TIMER=%s\n' "$(svc_state apt-daily.timer)"
     printf 'APT_DAILY_UPGRADE_TIMER=%s\n' "$(svc_state apt-daily-upgrade.timer)"
+    printf 'REBOOT_GUARD_TIMER=%s\n' "$(svc_state harden-reboot-guard.timer)"
     printf 'APT_CONFIG_CHECK=%s\n' "$apt_cfg_status"
     cat /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null || true
     cat /etc/apt/apt.conf.d/51-custom-reboot 2>/dev/null || true
     cat /etc/apt/apt.conf.d/52-docker-origin 2>/dev/null || true
+    cat /etc/systemd/system.conf.d/90-harden-fast-reboot.conf 2>/dev/null || true
     cat /etc/systemd/journald.conf.d/00-limits.conf 2>/dev/null || true
   } >> "$detail_file"
 

@@ -78,18 +78,36 @@ cmd_verify() {
   local detail_file="$1"
   local status="PASS"
   local notes=()
+  local -a checked_keys=(
+    "kernel.kptr_restrict=2"
+    "kernel.dmesg_restrict=1"
+    "kernel.unprivileged_bpf_disabled=1"
+    "net.core.bpf_jit_harden=2"
+    "kernel.kexec_load_disabled=1"
+    "kernel.yama.ptrace_scope=1"
+    "dev.tty.ldisc_autoload=0"
+    "fs.protected_symlinks=1"
+    "fs.protected_hardlinks=1"
+    "fs.protected_fifos=2"
+    "fs.protected_regular=2"
+    "fs.suid_dumpable=0"
+    "kernel.unprivileged_userns_clone=0"
+    "net.core.default_qdisc=fq"
+    "net.ipv4.tcp_congestion_control=bbr"
+    "net.ipv4.tcp_syncookies=1"
+    "net.ipv4.tcp_rfc1337=1"
+    "net.ipv4.conf.all.accept_redirects=0"
+    "net.ipv4.conf.all.send_redirects=0"
+    "net.ipv4.conf.all.accept_source_route=0"
+    "net.ipv4.conf.all.rp_filter=2"
+  )
 
   if [[ ! -f /etc/sysctl.d/99-hardening.conf ]]; then
     status="NOT_APPLIED"
     notes+=("missing:99-hardening.conf")
   else
-    local k val
-    for kv in \
-      "kernel.kptr_restrict=2" \
-      "kernel.dmesg_restrict=1" \
-      "kernel.unprivileged_bpf_disabled=1" \
-      "kernel.unprivileged_userns_clone=0" \
-      "net.ipv4.tcp_syncookies=1"; do
+    local kv k val
+    for kv in "${checked_keys[@]}"; do
       k="${kv%%=*}"
       val="$(sysctl -n "$k" 2>/dev/null || echo missing)"
       if [[ "$val" != "${kv#*=}" ]]; then
@@ -99,13 +117,16 @@ cmd_verify() {
     done
   fi
 
-  local summary="kspp_sysctl=${status}"
+  local summary="kspp_sysctl=${status} (checked=${#checked_keys[@]})"
   (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
 
   write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
   {
-    sysctl kernel.kptr_restrict kernel.dmesg_restrict kernel.unprivileged_bpf_disabled \
-      kernel.unprivileged_userns_clone net.ipv4.tcp_syncookies net.ipv4.tcp_congestion_control 2>&1 || true
+    local kv k
+    for kv in "${checked_keys[@]}"; do
+      k="${kv%%=*}"
+      printf '%s = %s\n' "$k" "$(sysctl -n "$k" 2>/dev/null || echo missing)"
+    done
   } >> "$detail_file"
 
   case "$status" in

@@ -156,10 +156,11 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+  local restic_timeout="${HARDEN_RESTIC_TIMEOUT:-30}"
   if [[ "${SKIP_NET_PREFLIGHT:-0}" -ne 1 ]]; then
-    # Fixed A10 probe: rc=0 (initialized), rc=10 (uninitialized), rc=1 (network/auth/timeout FAIL)
+    # Fixed A10 probe (--no-cache --no-lock): rc=0 (initialized), rc=10 (uninitialized), rc=1 (FAIL)
     local probe_rc=0
-    if probe_restic_repo /etc/restic/env 15; then
+    if probe_restic_repo /etc/restic/env "$restic_timeout"; then
       probe_rc=0
     else
       probe_rc=$?
@@ -169,7 +170,7 @@ EOF
       ok "Remote Restic repository is reachable and already initialized."
     elif [[ "$probe_rc" -eq 10 ]]; then
       info "Remote storage reachable and repository not yet initialized (rc=10)."
-      if tty_confirm "Initialize remote Restic repository now (restic init)?"; then
+      if [[ "${HARDEN_RESTIC_INIT:-0}" -eq 1 ]] || tty_confirm "Initialize remote Restic repository now (restic init)?"; then
         bash -c 'set -a && source /etc/restic/env && restic init'
         ok "Remote Restic repository initialized successfully"
       else
@@ -177,7 +178,7 @@ EOF
         exit 1
       fi
     else
-      err "Remote Restic repository probe failed (network/timeout/auth error); check proxy and /etc/restic/rclone.conf."
+      err "Remote Restic repository probe failed (network/timeout/auth error; timeout=${restic_timeout}s); check HARDEN_HTTPS_PROXY and /etc/restic/rclone.conf."
       exit 1
     fi
   else
@@ -194,6 +195,7 @@ cmd_verify() {
   local status="PASS"
   local notes=()
   local repo_probe="skipped"
+  local restic_timeout="${HARDEN_RESTIC_TIMEOUT:-30}"
 
   if [[ ! -f /etc/systemd/system/restic-backup.timer || ! -x /usr/local/sbin/vps-backup.sh ]]; then
     status="NOT_APPLIED"
@@ -215,7 +217,7 @@ cmd_verify() {
     fi
     if [[ -f /etc/restic/env && -f /etc/restic/pass && -f /etc/restic/rclone.conf && "${SKIP_NET_PREFLIGHT:-0}" -ne 1 ]]; then
       local prc=0
-      if probe_restic_repo /etc/restic/env 10; then
+      if probe_restic_repo /etc/restic/env "$restic_timeout"; then
         prc=0
       else
         prc=$?
@@ -240,6 +242,7 @@ cmd_verify() {
     printf 'BACKUP_TIMER=%s\n' "$(svc_state restic-backup.timer)"
     printf 'CHECK_TIMER=%s\n' "$(svc_state restic-check.timer)"
     printf 'REPO_PROBE=%s\n' "$repo_probe"
+    printf 'RESTIC_TIMEOUT=%s\n' "$restic_timeout"
     ls -la /etc/restic/pass /etc/restic/env /etc/restic/rclone.conf 2>&1 || true
   } >> "$detail_file"
 

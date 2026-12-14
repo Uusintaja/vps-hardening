@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # plugins/01_admin_sudo.sh - Batch 00 | required
-# Non-root admin account, SSH pubkey, cloud-user cleanup, sudoers, pam_wheel
+# Non-root admin account, SSH pubkey, cloud-user cleanup, sudoers, pam_wheel,
+# and strict draining of all extra sudo/wheel group members.
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -12,7 +13,7 @@ source "${SCRIPT_DIR}/lib/common.sh"
 PLUGIN_ID="01_admin_sudo"
 PLUGIN_BATCH="00"
 PLUGIN_CRITICALITY="required"
-PLUGIN_DESCRIPTION="Non-root admin user, cloud-user cleanup, hardened sudoers and pam_wheel"
+PLUGIN_DESCRIPTION="Non-root admin user, strict sudo/wheel drain, hardened sudoers and pam_wheel"
 
 cmd_meta() {
   cat <<EOF
@@ -92,14 +93,6 @@ cmd_apply() {
     fi
   fi
 
-  # Inventory other sudo group members so operator knows about legacy admin accounts
-  local other_sudo
-  other_sudo="$(getent group sudo 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n' | grep -v "^${admin_user}$" | grep -v '^$' || true)"
-  if [[ -n "$other_sudo" ]]; then
-    warn "Other existing users in 'sudo' group besides '${admin_user}': ${other_sudo//$'\n'/, }"
-    warn "Review whether they should remain in 'sudo' or be included via HARDEN_ALLOW_USERS."
-  fi
-
   # Persist chosen admin username for Batch 00 SSH plugin default AllowUsers
   install -d -m 0700 /var/lib/vps-hardening
   printf '%s\n' "$admin_user" > /var/lib/vps-hardening/admin_user
@@ -129,6 +122,28 @@ EOF
   rm -f "$tmp_sudoers"
   visudo -c >/dev/null
 
+  # Security-first: immediately drain all non-admin_user members from sudo and wheel
+  # AFTER admin_user, SSH key, and visudo validation succeed (F-06).
+  local grp member
+  local -a drained=()
+  for grp in sudo wheel; do
+    if getent group "$grp" >/dev/null 2>&1; then
+      while IFS= read -r member; do
+        [[ -z "$member" || "$member" == "$admin_user" || "$member" == "root" ]] && continue
+        if gpasswd -d "$member" "$grp" >/dev/null 2>&1 || deluser "$member" "$grp" >/dev/null 2>&1; then
+          drained+=("${member}:${grp}")
+        else
+          err "Failed to remove extra privileged user '${member}' from group '${grp}'."
+          exit 1
+        fi
+      done < <(getent group "$grp" 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n')
+    fi
+  done
+  if (( ${#drained[@]} > 0 )); then
+    ok "Drained extra sudo/wheel group members: ${drained[*]}"
+    warn "If you ran this via sudo from a drained account, switch to '${admin_user}' for subsequent SSH/sudo sessions."
+  fi
+
   cat <<'EOF' > /etc/logrotate.d/sudo
 /var/log/sudo.log {
     weekly
@@ -147,13 +162,14 @@ EOF
   if [[ -f /etc/pam.d/su ]] && ! grep -Eq '^[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_wheel\.so' /etc/pam.d/su; then
     sed -i -E 's/^#[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_wheel\.so[[:space:]]*$/auth       required   pam_wheel.so use_uid group=wheel/' /etc/pam.d/su
   fi
-  ok "Hardened sudoers, logrotate, and pam_wheel configured"
+  ok "Hardened sudoers, logrotate, pam_wheel, and exclusive admin_user sudo membership configured"
 }
 
 cmd_verify() {
   local detail_file="$1"
   local status="PASS"
   local notes=()
+  local recorded_admin=""
 
   if [[ ! -f /etc/sudoers.d/99-hardening ]]; then
     status="NOT_APPLIED"
@@ -168,11 +184,26 @@ cmd_verify() {
       notes+=("pam_wheel-missing")
     fi
     if [[ -f /var/lib/vps-hardening/admin_user ]]; then
-      local u
-      u="$(cat /var/lib/vps-hardening/admin_user)"
-      if ! validate_admin_username "$u" || ! id "$u" >/dev/null 2>&1; then
+      recorded_admin="$(cat /var/lib/vps-hardening/admin_user)"
+      if ! validate_admin_username "$recorded_admin" || ! id "$recorded_admin" >/dev/null 2>&1; then
         status="FAIL"
-        notes+=("admin-invalid-or-missing:${u}")
+        notes+=("admin-invalid-or-missing:${recorded_admin}")
+      else
+        # Strictly verify no extra users remain in sudo or wheel groups (F-06)
+        local grp m
+        local -a extra_members=()
+        for grp in sudo wheel; do
+          if getent group "$grp" >/dev/null 2>&1; then
+            while IFS= read -r m; do
+              [[ -z "$m" || "$m" == "$recorded_admin" || "$m" == "root" ]] && continue
+              extra_members+=("${m}:${grp}")
+            done < <(getent group "$grp" 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n')
+          fi
+        done
+        if (( ${#extra_members[@]} > 0 )); then
+          status="FAIL"
+          notes+=("extra-sudo-members:${extra_members[*]}")
+        fi
       fi
     fi
     if [[ -f /etc/sudoers.d/90-cloud-init-users ]]; then
@@ -188,7 +219,9 @@ cmd_verify() {
   {
     ls -la /etc/sudoers.d/99-hardening /var/log/sudo.log 2>&1 || true
     grep -E 'pam_wheel' /etc/pam.d/su 2>/dev/null || true
+    printf 'RECORDED_ADMIN=%s\n' "${recorded_admin:-none}"
     printf 'SUDO_GROUP=%s\n' "$(getent group sudo 2>/dev/null || echo unknown)"
+    printf 'WHEEL_GROUP=%s\n' "$(getent group wheel 2>/dev/null || echo unknown)"
     printf 'CLOUD_INIT_SUDOERS=%s\n' "$(test -f /etc/sudoers.d/90-cloud-init-users && echo present || echo absent)"
   } >> "$detail_file"
 

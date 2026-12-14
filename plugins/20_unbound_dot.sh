@@ -14,12 +14,24 @@ PLUGIN_BATCH="20"
 PLUGIN_CRITICALITY="required"
 PLUGIN_DESCRIPTION="Local Unbound DoT + DNSSEC resolver with immutable /etc/resolv.conf and rollback"
 
-DOT_UPSTREAMS=(
+DEFAULT_DOT_UPSTREAMS=(
   "9.9.9.9@853#dns.quad9.net"
   "149.112.112.112@853#dns.quad9.net"
   "1.1.1.1@853#cloudflare-dns.com"
   "1.0.0.1@853#cloudflare-dns.com"
 )
+
+# Script-scope state variables for EXIT trap safety under set -u (F-03)
+RESOLV_BAK="/run/vps-harden-resolv.$$.bak"
+UNBOUND_BAK="/run/vps-harden-unbound.$$.bak"
+RESOLVED_WAS_ACTIVE=0
+RESOLVED_WAS_ENABLED=0
+UNBOUND_PREEXISTING=0
+UNBOUND_HAD_CONF=0
+RESOLV_WAS_IMMUTABLE=0
+RESOLV_REWRITTEN=0
+RESOLV_LOCKED=0
+TRANSITION_ACTIVE=0
 
 cmd_meta() {
   cat <<EOF
@@ -30,67 +42,94 @@ PLUGIN_DESCRIPTION=${PLUGIN_DESCRIPTION}
 EOF
 }
 
-cmd_apply() {
-  # PID-scoped backup paths ensure zero cross-process cleanup collision
-  local resolv_bak="/run/vps-harden-resolv.$$.bak"
-  local unbound_bak="/run/vps-harden-unbound.$$.bak"
-  local resolved_was_active=0 resolved_was_enabled=0
-  local unbound_preexisting=0 unbound_had_conf=0
-  local resolv_was_immutable=0 resolv_rewritten=0 resolv_locked=0
-  local transition_active=0
-
-  cleanup_dns() {
-    local rc=$?
-    set +e
-    if [[ "$transition_active" -eq 1 ]]; then
-      if [[ "$resolv_rewritten" -eq 1 && "$resolv_locked" -eq 0 ]]; then
-        chattr -i /etc/resolv.conf 2>/dev/null || true
-        if [[ -e "$resolv_bak" || -L "$resolv_bak" ]]; then
-          warn "Restoring original /etc/resolv.conf after DNS transition failure..."
-          rm -f /etc/resolv.conf 2>/dev/null || true
-          cp -a "$resolv_bak" /etc/resolv.conf 2>/dev/null || true
-          [[ "$resolv_was_immutable" -eq 1 ]] && chattr +i /etc/resolv.conf 2>/dev/null || true
-        fi
-      fi
-      if [[ "$unbound_preexisting" -eq 1 ]]; then
-        if [[ "$unbound_had_conf" -eq 1 && -f "$unbound_bak" ]]; then
-          cp -a "$unbound_bak" /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null || true
-        else
-          rm -f /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null || true
-        fi
-        systemctl restart unbound 2>/dev/null || true
-      else
-        systemctl stop unbound 2>/dev/null || true
-        if [[ "$resolved_was_enabled" -eq 1 ]]; then
-          systemctl enable systemd-resolved 2>/dev/null || true
-        fi
-        if [[ "$resolved_was_active" -eq 1 ]]; then
-          systemctl start systemd-resolved 2>/dev/null || true
-        fi
+cleanup_dns() {
+  local rc=$?
+  set +e
+  if [[ "${TRANSITION_ACTIVE:-0}" -eq 1 ]]; then
+    if [[ "${RESOLV_REWRITTEN:-0}" -eq 1 && "${RESOLV_LOCKED:-0}" -eq 0 ]]; then
+      chattr -i /etc/resolv.conf 2>/dev/null || true
+      if [[ -e "${RESOLV_BAK:-}" || -L "${RESOLV_BAK:-}" ]]; then
+        warn "Restoring original /etc/resolv.conf after DNS transition failure..."
+        rm -f /etc/resolv.conf 2>/dev/null || true
+        cp -a "$RESOLV_BAK" /etc/resolv.conf 2>/dev/null || true
+        [[ "${RESOLV_WAS_IMMUTABLE:-0}" -eq 1 ]] && chattr +i /etc/resolv.conf 2>/dev/null || true
       fi
     fi
-    rm -f "$resolv_bak" "$unbound_bak" 2>/dev/null || true
-    return "$rc"
-  }
+    if [[ "${UNBOUND_PREEXISTING:-0}" -eq 1 ]]; then
+      if [[ "${UNBOUND_HAD_CONF:-0}" -eq 1 && -f "${UNBOUND_BAK:-}" ]]; then
+        cp -a "$UNBOUND_BAK" /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null || true
+      else
+        rm -f /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null || true
+      fi
+      systemctl restart unbound 2>/dev/null || true
+    else
+      systemctl stop unbound 2>/dev/null || true
+      if [[ "${RESOLVED_WAS_ENABLED:-0}" -eq 1 ]]; then
+        systemctl enable systemd-resolved 2>/dev/null || true
+      fi
+      if [[ "${RESOLVED_WAS_ACTIVE:-0}" -eq 1 ]]; then
+        systemctl start systemd-resolved 2>/dev/null || true
+      fi
+    fi
+  fi
+  rm -f "${RESOLV_BAK:-}" "${UNBOUND_BAK:-}" 2>/dev/null || true
+  return "$rc"
+}
+
+resolve_dot_upstreams() {
+  local -a out=()
+  if [[ -n "${HARDEN_DOT_UPSTREAMS:-}" ]]; then
+    local entry
+    IFS=',' read -r -a raw_arr <<< "$HARDEN_DOT_UPSTREAMS"
+    for entry in "${raw_arr[@]}"; do
+      entry="${entry//[[:space:]]/}"
+      [[ -z "$entry" ]] && continue
+      if [[ ! "$entry" =~ ^[0-9a-fA-F:.]+@[0-9]+#[A-Za-z0-9.-]+$ ]]; then
+        err "Invalid HARDEN_DOT_UPSTREAMS entry '${entry}' (expected ip@port#sni)."
+        exit 1
+      fi
+      out+=("$entry")
+    done
+    if (( ${#out[@]} == 0 )); then
+      err "HARDEN_DOT_UPSTREAMS was set but contained no valid entries."
+      exit 1
+    fi
+  else
+    out=("${DEFAULT_DOT_UPSTREAMS[@]}")
+  fi
+  printf '%s\n' "${out[@]}"
+}
+
+emit_unbound_diag() {
+  if command -v journalctl >/dev/null 2>&1; then
+    warn "Recent unbound journal entries (diagnostics for DoT/TLS/port-853 issues):"
+    journalctl -u unbound -n 15 --no-pager 2>/dev/null | sed 's/^/[unbound] /' >&2 || true
+  fi
+}
+
+cmd_apply() {
+  local -a dot_upstreams=()
+  mapfile -t dot_upstreams < <(resolve_dot_upstreams)
+
   trap cleanup_dns EXIT
 
-  systemctl is-active --quiet systemd-resolved 2>/dev/null && resolved_was_active=1
-  systemctl is-enabled --quiet systemd-resolved 2>/dev/null && resolved_was_enabled=1
+  systemctl is-active --quiet systemd-resolved 2>/dev/null && RESOLVED_WAS_ACTIVE=1
+  systemctl is-enabled --quiet systemd-resolved 2>/dev/null && RESOLVED_WAS_ENABLED=1
   if systemctl is-active --quiet unbound 2>/dev/null && grep -Eq '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.1([[:space:]]|$)' /etc/resolv.conf 2>/dev/null; then
-    unbound_preexisting=1
+    UNBOUND_PREEXISTING=1
     info "Detected preexisting local Unbound DNS; preserving rollback snapshot."
   fi
   if [[ "$(lsattr -d /etc/resolv.conf 2>/dev/null | awk '{print $1}' || true)" == *i* ]]; then
-    resolv_was_immutable=1
+    RESOLV_WAS_IMMUTABLE=1
   fi
   if [[ -f /etc/unbound/unbound.conf.d/00-hardening.conf ]]; then
-    cp -a /etc/unbound/unbound.conf.d/00-hardening.conf "$unbound_bak"
-    unbound_had_conf=1
+    cp -a /etc/unbound/unbound.conf.d/00-hardening.conf "$UNBOUND_BAK"
+    UNBOUND_HAD_CONF=1
   fi
 
-  transition_active=1
+  TRANSITION_ACTIVE=1
 
-  if [[ "$resolved_was_active" -eq 1 || "$resolved_was_enabled" -eq 1 ]]; then
+  if [[ "$RESOLVED_WAS_ACTIVE" -eq 1 || "$RESOLVED_WAS_ENABLED" -eq 1 ]]; then
     systemctl disable --now systemd-resolved
   fi
 
@@ -122,6 +161,8 @@ server:
     do-not-query-localhost: yes
 
     num-threads: 2
+    so-sndbuf: 0
+    so-rcvbuf: 0
     msg-cache-size: 32m
     rrset-cache-size: 64m
     cache-min-ttl: 60
@@ -138,7 +179,7 @@ forward-zone:
     forward-tls-upstream: yes
 EOF
     local upstream
-    for upstream in "${DOT_UPSTREAMS[@]}"; do
+    for upstream in "${dot_upstreams[@]}"; do
       printf '    forward-addr: %s\n' "$upstream"
     done
   } > /etc/unbound/unbound.conf.d/00-hardening.conf
@@ -160,6 +201,7 @@ EOF
   dig_ad="$(dig @127.0.0.1 example.com +dnssec +time=5 +tries=3 2>/dev/null || true)"
   if ! grep -q 'flags:.* ad' <<< "$dig_ad"; then
     err "Local Unbound did not return DNSSEC AD flag for example.com; refusing to touch /etc/resolv.conf."
+    emit_unbound_diag
     exit 1
   fi
 
@@ -168,22 +210,29 @@ EOF
     dig_res="$(dig @127.0.0.1 "$domain" +dnssec +short +time=5 +tries=3 2>/dev/null || true)"
     if [[ -z "$dig_res" ]]; then
       err "Local Unbound failed to resolve ${domain}; refusing to touch /etc/resolv.conf."
+      emit_unbound_diag
       exit 1
     fi
   done
   ok "DNSSEC AD and critical domain probes passed"
 
-  if [[ -e /etc/resolv.conf || -L /etc/resolv.conf ]]; then
-    cp -a /etc/resolv.conf "$resolv_bak"
+  # Prevent dhcpcd from fighting chattr +i on /etc/resolv.conf (F-08)
+  if [[ -f /etc/dhcpcd.conf ]] && ! grep -Eq '^[[:space:]]*nohook[[:space:]]+.*resolv\.conf' /etc/dhcpcd.conf; then
+    printf '\n# Added by vps-hardening (20_unbound_dot) to prevent dhcpcd overwriting immutable resolv.conf\nnohook resolv.conf\n' >> /etc/dhcpcd.conf
+    ok "Added 'nohook resolv.conf' to /etc/dhcpcd.conf"
   fi
-  resolv_rewritten=1
+
+  if [[ -e /etc/resolv.conf || -L /etc/resolv.conf ]]; then
+    cp -a /etc/resolv.conf "$RESOLV_BAK"
+  fi
+  RESOLV_REWRITTEN=1
   chattr -i /etc/resolv.conf 2>/dev/null || true
   rm -f /etc/resolv.conf
   printf 'nameserver 127.0.0.1\noptions edns0 trust-ad\n' > /etc/resolv.conf
   chmod 0644 /etc/resolv.conf
   chattr +i /etc/resolv.conf
-  resolv_locked=1
-  transition_active=0
+  RESOLV_LOCKED=1
+  TRANSITION_ACTIVE=0
   ok "Unbound DoT+DNSSEC active and /etc/resolv.conf locked immutable"
 }
 
