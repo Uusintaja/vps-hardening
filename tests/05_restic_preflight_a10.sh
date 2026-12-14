@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # tests/05_restic_preflight_a10.sh
-# Regression matrix for fixed A10 probe_restic_repo() classification:
+# Regression matrix for fixed A10 + R-01 probe_restic_repo() classification:
 #   rc=0 -> 0 (initialized)
 #   rc=10 + repository does not exist -> 10 (uninitialized)
+#   rc=12 + wrong password or no key found -> 12 (wrong password, distinct from net fail)
 #   rc=124 timeout (even with "Is there a repository" text!) -> 1 (FAIL)
 #   rc=1 connection refused / 401 / context canceled -> 1 (FAIL)
 # ==============================================================================
@@ -82,6 +83,19 @@ trap 'echo "Fatal: unable to open config file: context canceled" >&2; echo "Is t
 sleep 10
 EOF
 run_case "timeout-rc124" 1 1
+
+# Case 6: Wrong password / key mismatch (rc=12; R-01)
+cat > "${BIN}/restic" << 'EOF'
+#!/usr/bin/env bash
+echo "Fatal: wrong password or no key found" >&2
+exit 12
+EOF
+run_case "wrong-password-rc12" 12
+if grep -qi 'wrong password' <<< "${RESTIC_PROBE_LAST_ERR:-}"; then
+  pass "R-01 RESTIC_PROBE_LAST_ERR captured sanitized wrong-password stderr"
+else
+  fail "R-01 RESTIC_PROBE_LAST_ERR missing wrong-password text: ${RESTIC_PROBE_LAST_ERR:-empty}"
+fi
 
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

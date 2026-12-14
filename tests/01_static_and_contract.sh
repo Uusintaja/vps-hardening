@@ -66,5 +66,29 @@ else
   fail "harden.sh list failed"
 fi
 
+# 3. Verify thin orchestrator boundary and unordered commands/ modules
+harden_lines="$(wc -l < "${ROOT_DIR}/harden.sh" | tr -d '[:space:]')"
+if (( harden_lines <= 200 )); then
+  pass "harden.sh stays thin (${harden_lines} lines <= 200)"
+else
+  fail "harden.sh exceeded thin orchestrator budget (${harden_lines} lines > 200)"
+fi
+
+CMD_OK=1
+for cname in apply verify bundle netcheck status list; do
+  cfile="${ROOT_DIR}/commands/${cname}.sh"
+  if [[ ! -f "$cfile" ]] || ! grep -q "^cmd_${cname}()" "$cfile"; then
+    CMD_OK=0
+    fail "missing command module or cmd_${cname}(): commands/${cname}.sh"
+  fi
+done
+if find "${ROOT_DIR}/commands" -maxdepth 1 -type f -name '[0-9][0-9]_*.sh' | grep -q .; then
+  CMD_OK=0
+  fail "commands/ must not use numeric batch prefixes"
+fi
+if (( CMD_OK == 1 )); then
+  pass "all 6 unordered command modules verified in commands/"
+fi
+
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

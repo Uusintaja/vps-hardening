@@ -1,6 +1,6 @@
-# Debian 13 VPS Hardening System — v4.0.2 架构与契约规范
+# Debian 13 VPS Hardening System — v4.2.0 架构与契约规范
 
-> 本文档为 **v4.0.2 插件化架构** 的权威设计规范与测试验收边界说明，面向维护者、操作员以及独立审计 Agent。
+> 本文档为 **v4.2.0 插件化架构** 的权威设计规范与测试验收边界说明，面向维护者、操作员以及独立审计 Agent。
 
 ---
 
@@ -18,9 +18,16 @@
 ## 2. 目录结构
 
 ```text
-vps-hardening-v4.0.2/
-  harden.sh                       # 薄总控（apply | verify | status | list）
+vps-hardening-v4.2.0/
+  harden.sh                       # 薄总控分发入口（<=200 行，仅负责参数路由、插件发现与日志目录初始化）
   04_nas_backup_ops.sh            # 本地 NAS 侧三端零知识抗勒索备份脚本（独立于 VPS 总控）
+  commands/                       # 6 个无优先级子命令模块（按需加载，不带数字批次前缀）
+    apply.sh                      # 批次有序插件执行引擎、flock 并发锁与信号收口
+    verify.sh                     # 独立只读活体巡检与 system_posture 基线核验
+    bundle.sh                     # Agent 专用重型审计与原子 .tar.xz 打包
+    netcheck.sh                   # 只读网络/代理/DoT/NTS 连通性预检
+    status.sh                     # 零写入、无锁状态查看
+    list.sh                       # 零写入、无锁插件清单列举
   lib/
     common.sh                     # 共享纯 ASCII 底层库（日志/safe_timeout/tty_read/用户名校验/统一脱敏/A10 Restic 探针）
   plugins/                        # 13 个离散插件（均实现 meta | apply | verify）
@@ -144,3 +151,13 @@ vps-hardening-v4.0.2/
    - 非 Debian 13 或非 amd64 发行版适配；
    - 宿主侧人机 harness、Windows/PowerShell 封箱脚本或 tmux 编排（属外部 ops 工具层）；
    - 在已损坏的根文件系统或人为破坏 `/bin`/`/usr` 基础工具的极端故障注入。
+
+---
+
+## 8. v4.1.0 – v4.2.0 架构演进
+
+- **轻量化网络探测 (`harden.sh netcheck`)**：只读检查代理、APT/Docker 镜像源、DoT 853 与显式 IPv4 NTS-KE 4460 连通性（缺失 `curl` 时自动回退 TCP/443）；支持 `HARDEN_HTTP_PROXY` / `HARDEN_HTTPS_PROXY` 透传（强制附带本地回环 `NO_PROXY` 且日志自动脱敏凭据）。
+- **低峰窗口强制自动重启**：`30_unattended_upgrades` 强制启用低峰自动重启（默认 `04:30`，无关闭开关），配合 `harden-reboot-guard.timer`（重启前 5 分钟 Webhook 预警）、`DefaultTimeoutStopSec=30s` 快速收敛与 `harden-boot-notify.service` 重启后回执。
+- **Agent 专用重型审计与打包 (`harden.sh bundle`)**：将重型验收（`verify --strict`、`ssh-audit`、`debsums -s`、容器 DNS 实测与脱敏主机快照）归档至 `/var/log/vps-hardening/deep-audit-<UTC>-pid<PID>/`，再将整个 `/var/log/vps-hardening/`（排除历史 `.tar.xz`）原子打包为 `.tar.xz` 并输出绝对路径与 SHA-256，供直接下载交由本地 Agent `grep` 分析。
+- **SOP v2.6 安全基线对齐**：`01_admin_sudo` 恢复 `wheel` 组全空不变量并清理残留 `/root/.ssh/authorized_keys`；`10_nftables` 恢复 IPv6 `/64` 前缀限速与 `update ... counter drop` 语义；`system_posture` 纳入 `/etc/ld.so.preload`、UID 0 唯一性与 AppArmor 检查。
+- **薄总控与 `commands/` 无序子命令拆分**：`harden.sh` 收敛为 156 行薄分发器，6 个平等无优先级的子命令（`apply`、`verify`、`bundle`、`netcheck`、`status`、`list`）独立拆至 `commands/*.sh` 按需加载，与严格按数字批次排序的 `plugins/<NN>_*.sh` 形成清晰边界。

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # tests/06_v410_regressions.sh
-# Regression suite for v4.1.0 fixes (F-01..F-08, F-12, F-14..F-17, netcheck,
-# proxy propagation, mandatory reboot guard, post-reboot boot-notify)
+# Regression suite for v4.1.x & v4.2.0 fixes (F-01..F-17, R-01..R-04,
+# empty wheel invariant, IPv6 /64 ratelimit, Agent bundle .tar.xz packer)
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -136,24 +136,29 @@ else
   fail "proxy propagation/sanitization failed: out=${PROXY_OUT} san=${PROXY_SAN}"
 fi
 
-# 6. F-07/F-15: 20_unbound_dot rejects invalid HARDEN_DOT_UPSTREAMS and includes so-sndbuf: 0
+# 6. F-07/F-08/F-15/R-03: 20_unbound_dot validates HARDEN_DOT_UPSTREAMS, loopback dnq_localhost, so-sndbuf, dhcpcd
 set +e
 HARDEN_DOT_UPSTREAMS="not-a-valid-upstream" "${ROOT_DIR}/plugins/20_unbound_dot.sh" apply >"${TMP}/dot_inv.out" 2>&1
 rc_dot=$?
 set -e
 if [[ $rc_dot -ne 0 ]] && grep -q 'Invalid HARDEN_DOT_UPSTREAMS' "${TMP}/dot_inv.out" \
    && grep -q 'so-sndbuf: 0' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
-   && grep -q 'nohook resolv.conf' "${ROOT_DIR}/plugins/20_unbound_dot.sh"; then
-  pass "F-07/F-08/F-15 unbound DoT validates HARDEN_DOT_UPSTREAMS, sets so-sndbuf: 0, guards dhcpcd"
+   && grep -q 'nohook resolv.conf' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
+   && grep -q 'dnq_localhost="no"' "${ROOT_DIR}/plugins/20_unbound_dot.sh"; then
+  pass "F-07/F-08/F-15/R-03 unbound DoT validation, loopback relay auto-allow, so-sndbuf: 0, dhcpcd guard"
 else
-  fail "F-07/F-08/F-15 unbound DoT checks failed: rc_dot=${rc_dot}"
+  fail "F-07/F-08/F-15/R-03 unbound DoT checks failed: rc_dot=${rc_dot}"
 fi
 
-# 7. F-14: 30_docker_engine uses --retry-all-errors
-if grep -q -- '--retry-all-errors' "${ROOT_DIR}/plugins/30_docker_engine.sh"; then
-  pass "F-14 30_docker_engine uses curl --retry-all-errors"
+# 7. F-14 & v4.2.0 SOP parity: --retry-all-errors, IPv6 /64 update mask, empty wheel invariant
+if grep -q -- '--retry-all-errors' "${ROOT_DIR}/plugins/30_docker_engine.sh" \
+   && grep -q 'ip6 saddr & ffff:ffff:ffff:ffff::' "${ROOT_DIR}/plugins/10_nftables.sh" \
+   && grep -q 'update @ssh_ratelimit_v4' "${ROOT_DIR}/plugins/10_nftables.sh" \
+   && ! grep -q 'usermod -aG sudo,wheel' "${ROOT_DIR}/plugins/01_admin_sudo.sh" \
+   && grep -q 'wheel-not-empty' "${ROOT_DIR}/plugins/01_admin_sudo.sh"; then
+  pass "F-14 + v4.2.0 parity: Docker retry-all-errors, IPv6 /64 update ratelimit, empty wheel invariant"
 else
-  fail "F-14 30_docker_engine missing --retry-all-errors"
+  fail "F-14 / v4.2.0 parity checks failed"
 fi
 
 # 8. F-16 / Mandatory Reboot Guard: calc_guard_time midnight wrap & invalid HARDEN_REBOOT_TIME rejection
@@ -181,6 +186,29 @@ if [[ $rc_nc_help -eq 0 && $rc_nc_bad -eq 2 ]]; then
   pass "harden.sh netcheck CLI contract verified (--help rc=0, unknown opt rc=2)"
 else
   fail "harden.sh netcheck CLI contract failed: help=${rc_nc_help} bad=${rc_nc_bad}"
+fi
+
+# 10. v4.2.0 Agent bundle command: creates deep-audit dir, packs .tar.xz excluding nested .tar.xz,
+#     prints BUNDLE_COMPLETE=1, BUNDLE_PATH, BUNDLE_SHA256
+BUNDLE_LOGS="${TMP}/vps-hardening"
+mkdir -p "${BUNDLE_LOGS}/apply-mock"
+printf 'OUTCOME=PASS\n' > "${BUNDLE_LOGS}/apply-mock/summary.env"
+# Place a dummy old .tar.xz inside LOG_BASE to verify --exclude='*.tar.xz' prevents recursion
+printf 'old-archive' > "${BUNDLE_LOGS}/old-bundle.tar.xz"
+set +e
+HARDEN_PLUGIN_DIR="$PDIR" HARDEN_LOG_BASE="$BUNDLE_LOGS" HARDEN_BUNDLE_OFFLINE=1 \
+  "${ROOT_DIR}/harden.sh" bundle --skip-deep >"${TMP}/bundle_skip.out" 2>&1
+rc_bskip=$?
+set -e
+BPATH="$(awk -F= '$1=="BUNDLE_PATH"{print $2}' "${TMP}/bundle_skip.out" 2>/dev/null || true)"
+if [[ $rc_bskip -eq 0 && -f "$BPATH" ]] \
+   && grep -q '^BUNDLE_COMPLETE=1$' "${TMP}/bundle_skip.out" \
+   && grep -q '^BUNDLE_SHA256=[0-9a-f]\{64\}$' "${TMP}/bundle_skip.out" \
+   && tar -tJf "$BPATH" | grep -q 'vps-hardening/apply-mock/summary.env' \
+   && ! tar -tJf "$BPATH" | grep -q '\.tar\.xz$'; then
+  pass "v4.2.0 harden.sh bundle packs valid .tar.xz with SHA256 and excludes nested .tar.xz"
+else
+  fail "v4.2.0 bundle test failed: rc=${rc_bskip} bpath=${BPATH} out=$(cat "${TMP}/bundle_skip.out")"
 fi
 
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.1.0)
+# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.2.0)
 # ==============================================================================
 
 # Guard against double-sourcing
 [[ -n "${_VPS_HARDEN_COMMON_LOADED:-}" ]] && return 0
 _VPS_HARDEN_COMMON_LOADED=1
 
-HARDEN_VERSION="v4.1.0"
+HARDEN_VERSION="v4.2.0"
+RESTIC_PROBE_LAST_ERR=""
 
 # Pure ASCII logging helpers
 info() { printf '[INFO] %s\n' "$*"; }
@@ -186,16 +187,18 @@ svc_state() {
   printf '%s' "${st:-unknown}"
 }
 
-# probe_restic_repo: read-only Restic repo reachability probe (A10 fixed logic + --no-lock).
+# probe_restic_repo: read-only Restic repo reachability probe (A10 + --no-lock + R-01 rc=12).
 # Returns:
 #   0  = reachable & initialized
 #   10 = reachable & uninitialized (ONLY rc=10 + explicit missing-repo message, no net/auth error)
-#   1  = unreachable / timeout / auth failure / error
+#   12 = reachable & wrong password / no matching key in repository (R-01)
+#   1  = unreachable / timeout / network / remote auth failure / error
 probe_restic_repo() {
   local env_file="${1:-/etc/restic/env}"
   local timeout_sec="${2:-${HARDEN_RESTIC_TIMEOUT:-30}}"
   local out=""
   local rc=0
+  RESTIC_PROBE_LAST_ERR=""
 
   if out="$(safe_timeout "$timeout_sec" bash -c 'set -a && source "$1" && restic --no-cache --no-lock cat config' _ "$env_file" 2>&1 >/dev/null)"; then
     return 0
@@ -203,8 +206,20 @@ probe_restic_repo() {
     rc=$?
   fi
 
-  # Timeout or non-10 exit codes are ALWAYS failures
-  if (( rc == 124 || rc != 10 )); then
+  RESTIC_PROBE_LAST_ERR="$(printf '%s' "$out" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' | cut -c1-240 | sanitize_stream)"
+
+  # Timeout is ALWAYS a failure
+  if (( rc == 124 )); then
+    return 1
+  fi
+
+  # Explicit wrong password / key mismatch (rc=12) separated from network/timeout errors (R-01)
+  if (( rc == 12 )) || grep -qiE 'wrong password or no key found' <<< "$out"; then
+    return 12
+  fi
+
+  # Non-10 exit codes are failures
+  if (( rc != 10 )); then
     return 1
   fi
 

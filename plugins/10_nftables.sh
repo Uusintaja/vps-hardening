@@ -37,7 +37,7 @@ cmd_apply() {
     dhcpv6_rule="        ip6 saddr fe80::/10 udp dport 546 accept"
   fi
 
-  # Configurable SSH rate limit (F-17): relaxed default 10/minute burst 15
+  # Configurable SSH rate limit (F-17): default 10/minute burst 15
   local ssh_rate="${HARDEN_SSH_RATE_LIMIT:-10/minute}"
   local ssh_burst="${HARDEN_SSH_BURST:-15}"
   if [[ ! "$ssh_rate" =~ ^[0-9]+/(second|minute|hour)$ ]]; then
@@ -140,9 +140,9 @@ ${dhcpv6_rule}
         iifname { "docker0", "br-*" } udp dport 53 accept
         iifname { "docker0", "br-*" } tcp dport 53 accept
 
-${ssh_allow_rules}        tcp dport 22 ct state new add @ssh_ratelimit_v4 { ip saddr limit rate over ${ssh_rate} burst ${ssh_burst} packets } drop
-        tcp dport 22 ct state new add @ssh_ratelimit_v6 { ip6 saddr limit rate over ${ssh_rate} burst ${ssh_burst} packets } drop
-        tcp dport 22 accept
+${ssh_allow_rules}        tcp dport 22 ct state new update @ssh_ratelimit_v4 { ip saddr limit rate over ${ssh_rate} burst ${ssh_burst} packets } counter drop
+        tcp dport 22 ct state new update @ssh_ratelimit_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over ${ssh_rate} burst ${ssh_burst} packets } counter drop
+        tcp dport 22 ct state new accept
     }
 
     chain forward {

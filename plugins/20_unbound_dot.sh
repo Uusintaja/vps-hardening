@@ -111,6 +111,18 @@ cmd_apply() {
   local -a dot_upstreams=()
   mapfile -t dot_upstreams < <(resolve_dot_upstreams)
 
+  # Automatically allow loopback upstream queries ONLY when HARDEN_DOT_UPSTREAMS
+  # explicitly targets 127.x or ::1 (e.g. local test DoT relay; R-03).
+  local dnq_localhost="yes"
+  local upstream
+  for upstream in "${dot_upstreams[@]}"; do
+    if [[ "$upstream" =~ ^(127\.|::1@) ]]; then
+      dnq_localhost="no"
+      info "Loopback DoT upstream detected (${upstream}); setting do-not-query-localhost: no"
+      break
+    fi
+  done
+
   trap cleanup_dns EXIT
 
   systemctl is-active --quiet systemd-resolved 2>/dev/null && RESOLVED_WAS_ACTIVE=1
@@ -135,7 +147,7 @@ cmd_apply() {
 
   install -d -m 0755 /etc/unbound/unbound.conf.d
   {
-    cat <<'EOF'
+    cat <<EOF
 server:
     interface: 127.0.0.1
     interface: ::1
@@ -158,7 +170,7 @@ server:
     harden-below-nxdomain: yes
     harden-large-queries: yes
     use-caps-for-id: yes
-    do-not-query-localhost: yes
+    do-not-query-localhost: ${dnq_localhost}
 
     num-threads: 2
     so-sndbuf: 0
@@ -178,7 +190,6 @@ forward-zone:
     name: "."
     forward-tls-upstream: yes
 EOF
-    local upstream
     for upstream in "${dot_upstreams[@]}"; do
       printf '    forward-addr: %s\n' "$upstream"
     done

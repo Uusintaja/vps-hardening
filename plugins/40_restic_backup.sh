@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # plugins/40_restic_backup.sh - Batch 40 | optional
-# Zero-knowledge Restic backup + timers with fail-closed rclone & A10 probe
+# Zero-knowledge Restic backup + timers with fail-closed rclone & A10/R-01 probe
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -158,7 +158,8 @@ EOF
 
   local restic_timeout="${HARDEN_RESTIC_TIMEOUT:-30}"
   if [[ "${SKIP_NET_PREFLIGHT:-0}" -ne 1 ]]; then
-    # Fixed A10 probe (--no-cache --no-lock): rc=0 (initialized), rc=10 (uninitialized), rc=1 (FAIL)
+    # A10 + R-01 probe (--no-cache --no-lock):
+    #   rc=0 (initialized), rc=10 (uninitialized), rc=12 (wrong password), rc=1 (net/timeout/auth)
     local probe_rc=0
     if probe_restic_repo /etc/restic/env "$restic_timeout"; then
       probe_rc=0
@@ -177,8 +178,14 @@ EOF
         err "Repository not initialized; aborting fail-closed without enabling broken timers."
         exit 1
       fi
+    elif [[ "$probe_rc" -eq 12 ]]; then
+      err "Remote Restic repository is reachable, but /etc/restic/pass does not match repository keys (wrong password or no key found, rc=12)."
+      [[ -n "${RESTIC_PROBE_LAST_ERR:-}" ]] && err "Restic detail: ${RESTIC_PROBE_LAST_ERR}"
+      err "Either restore the original /etc/restic/pass or point RESTIC_REPOSITORY in /etc/restic/env to a new repository path."
+      exit 1
     else
       err "Remote Restic repository probe failed (network/timeout/auth error; timeout=${restic_timeout}s); check HARDEN_HTTPS_PROXY and /etc/restic/rclone.conf."
+      [[ -n "${RESTIC_PROBE_LAST_ERR:-}" ]] && err "Restic detail: ${RESTIC_PROBE_LAST_ERR}"
       exit 1
     fi
   else
@@ -227,6 +234,9 @@ cmd_verify() {
         10) repo_probe="reachable-uninitialized"
             if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
             notes+=("repo-uninitialized") ;;
+        12) repo_probe="wrong-password-or-key-mismatch"
+            status="FAIL"
+            notes+=("repo-wrong-password") ;;
         *)  repo_probe="unreachable-or-auth-error"
             status="FAIL"
             notes+=("repo-probe-failed") ;;
@@ -243,6 +253,7 @@ cmd_verify() {
     printf 'CHECK_TIMER=%s\n' "$(svc_state restic-check.timer)"
     printf 'REPO_PROBE=%s\n' "$repo_probe"
     printf 'RESTIC_TIMEOUT=%s\n' "$restic_timeout"
+    [[ -n "${RESTIC_PROBE_LAST_ERR:-}" ]] && printf 'PROBE_ERR=%s\n' "$RESTIC_PROBE_LAST_ERR"
     ls -la /etc/restic/pass /etc/restic/env /etc/restic/rclone.conf 2>&1 || true
   } >> "$detail_file"
 

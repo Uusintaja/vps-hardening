@@ -107,7 +107,8 @@ cmd_apply() {
   apt_retry install -y \
     sudo ca-certificates curl gnupg jq nftables dnsutils \
     unbound dns-root-data chrony systemd-zram-generator unattended-upgrades \
-    apt-listchanges debsums restic rclone e2fsprogs iproute2 logrotate
+    apt-listchanges debsums restic rclone e2fsprogs iproute2 logrotate \
+    ssh-audit xz-utils
 
   if [[ -f /var/run/reboot-required ]]; then
     warn "Kernel or core library upgraded (/var/run/reboot-required exists). Reboot after Batch 00."
@@ -148,7 +149,7 @@ cmd_verify() {
       notes+=("tz=${tz}")
     fi
     local bin
-    for bin in nft unbound chronyd restic rclone jq; do
+    for bin in nft unbound chronyd restic rclone jq xz; do
       if ! command -v "$bin" >/dev/null 2>&1; then
         status="FAIL"
         notes+=("missing:${bin}")

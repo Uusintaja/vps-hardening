@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # plugins/01_admin_sudo.sh - Batch 00 | required
-# Non-root admin account, SSH pubkey, cloud-user cleanup, sudoers, pam_wheel,
-# and strict draining of all extra sudo/wheel group members.
+# Non-root admin account, SSH pubkey, /root/.ssh/authorized_keys cleanup,
+# cloud-user cleanup, sudoers, empty wheel group (pam_wheel), strict sudo drain.
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -13,7 +13,7 @@ source "${SCRIPT_DIR}/lib/common.sh"
 PLUGIN_ID="01_admin_sudo"
 PLUGIN_BATCH="00"
 PLUGIN_CRITICALITY="required"
-PLUGIN_DESCRIPTION="Non-root admin user, strict sudo/wheel drain, hardened sudoers and pam_wheel"
+PLUGIN_DESCRIPTION="Non-root admin user, strict sudo drain, empty wheel pam_wheel, root key cleanup"
 
 cmd_meta() {
   cat <<EOF
@@ -45,11 +45,13 @@ cmd_apply() {
     adduser --gecos "" "$admin_user" </dev/tty >/dev/tty 2>&1
     ok "Created admin user: ${admin_user}"
   else
-    info "User ${admin_user} already exists; ensuring sudo/wheel memberships."
+    info "User ${admin_user} already exists; ensuring sudo membership."
   fi
 
+  # Keep wheel group EMPTY per SOP v2.6 so pam_wheel.so blocks direct 'su' for everyone
+  # and forces all privilege escalation through sudo (/var/log/sudo.log).
   groupadd -f wheel
-  usermod -aG sudo,wheel "$admin_user"
+  usermod -aG sudo "$admin_user"
 
   local home_dir
   home_dir="$(getent passwd "$admin_user" | cut -d: -f6)"
@@ -122,26 +124,41 @@ EOF
   rm -f "$tmp_sudoers"
   visudo -c >/dev/null
 
-  # Security-first: immediately drain all non-admin_user members from sudo and wheel
-  # AFTER admin_user, SSH key, and visudo validation succeed (F-06).
-  local grp member
+  # Security-first: drain all non-admin_user members from sudo, and drain ALL non-root
+  # members from wheel (keeping wheel empty per SOP v2.6).
+  local member
   local -a drained=()
-  for grp in sudo wheel; do
-    if getent group "$grp" >/dev/null 2>&1; then
-      while IFS= read -r member; do
-        [[ -z "$member" || "$member" == "$admin_user" || "$member" == "root" ]] && continue
-        if gpasswd -d "$member" "$grp" >/dev/null 2>&1 || deluser "$member" "$grp" >/dev/null 2>&1; then
-          drained+=("${member}:${grp}")
-        else
-          err "Failed to remove extra privileged user '${member}' from group '${grp}'."
-          exit 1
-        fi
-      done < <(getent group "$grp" 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n')
-    fi
-  done
+  if getent group sudo >/dev/null 2>&1; then
+    while IFS= read -r member; do
+      [[ -z "$member" || "$member" == "$admin_user" || "$member" == "root" ]] && continue
+      if gpasswd -d "$member" sudo >/dev/null 2>&1 || deluser "$member" sudo >/dev/null 2>&1; then
+        drained+=("${member}:sudo")
+      else
+        err "Failed to remove extra privileged user '${member}' from group 'sudo'."
+        exit 1
+      fi
+    done < <(getent group sudo 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n')
+  fi
+  if getent group wheel >/dev/null 2>&1; then
+    while IFS= read -r member; do
+      [[ -z "$member" || "$member" == "root" ]] && continue
+      if gpasswd -d "$member" wheel >/dev/null 2>&1 || deluser "$member" wheel >/dev/null 2>&1; then
+        drained+=("${member}:wheel")
+      else
+        err "Failed to remove user '${member}' from group 'wheel'."
+        exit 1
+      fi
+    done < <(getent group wheel 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n')
+  fi
   if (( ${#drained[@]} > 0 )); then
-    ok "Drained extra sudo/wheel group members: ${drained[*]}"
+    ok "Drained privileged group members: ${drained[*]}"
     warn "If you ran this via sudo from a drained account, switch to '${admin_user}' for subsequent SSH/sudo sessions."
+  fi
+
+  # Remove residual /root/.ssh/authorized_keys once admin_user's key is verified present
+  if [[ -s "${home_dir}/.ssh/authorized_keys" && -e /root/.ssh/authorized_keys ]]; then
+    rm -f /root/.ssh/authorized_keys
+    ok "Removed residual /root/.ssh/authorized_keys (admin_user SSH key is in place)"
   fi
 
   cat <<'EOF' > /etc/logrotate.d/sudo
@@ -162,7 +179,7 @@ EOF
   if [[ -f /etc/pam.d/su ]] && ! grep -Eq '^[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_wheel\.so' /etc/pam.d/su; then
     sed -i -E 's/^#[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_wheel\.so[[:space:]]*$/auth       required   pam_wheel.so use_uid group=wheel/' /etc/pam.d/su
   fi
-  ok "Hardened sudoers, logrotate, pam_wheel, and exclusive admin_user sudo membership configured"
+  ok "Hardened sudoers, logrotate, empty wheel pam_wheel, and exclusive admin_user sudo membership configured"
 }
 
 cmd_verify() {
@@ -189,22 +206,33 @@ cmd_verify() {
         status="FAIL"
         notes+=("admin-invalid-or-missing:${recorded_admin}")
       else
-        # Strictly verify no extra users remain in sudo or wheel groups (F-06)
-        local grp m
-        local -a extra_members=()
-        for grp in sudo wheel; do
-          if getent group "$grp" >/dev/null 2>&1; then
-            while IFS= read -r m; do
-              [[ -z "$m" || "$m" == "$recorded_admin" || "$m" == "root" ]] && continue
-              extra_members+=("${m}:${grp}")
-            done < <(getent group "$grp" 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n')
-          fi
-        done
-        if (( ${#extra_members[@]} > 0 )); then
+        local m
+        local -a extra_sudo=() extra_wheel=()
+        if getent group sudo >/dev/null 2>&1; then
+          while IFS= read -r m; do
+            [[ -z "$m" || "$m" == "$recorded_admin" || "$m" == "root" ]] && continue
+            extra_sudo+=("$m")
+          done < <(getent group sudo 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n')
+        fi
+        if getent group wheel >/dev/null 2>&1; then
+          while IFS= read -r m; do
+            [[ -z "$m" || "$m" == "root" ]] && continue
+            extra_wheel+=("$m")
+          done < <(getent group wheel 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n')
+        fi
+        if (( ${#extra_sudo[@]} > 0 )); then
           status="FAIL"
-          notes+=("extra-sudo-members:${extra_members[*]}")
+          notes+=("extra-sudo-members:${extra_sudo[*]}")
+        fi
+        if (( ${#extra_wheel[@]} > 0 )); then
+          status="FAIL"
+          notes+=("wheel-not-empty:${extra_wheel[*]}")
         fi
       fi
+    fi
+    if [[ -e /root/.ssh/authorized_keys ]]; then
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("root-authorized-keys-present")
     fi
     if [[ -f /etc/sudoers.d/90-cloud-init-users ]]; then
       if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
@@ -222,6 +250,7 @@ cmd_verify() {
     printf 'RECORDED_ADMIN=%s\n' "${recorded_admin:-none}"
     printf 'SUDO_GROUP=%s\n' "$(getent group sudo 2>/dev/null || echo unknown)"
     printf 'WHEEL_GROUP=%s\n' "$(getent group wheel 2>/dev/null || echo unknown)"
+    printf 'ROOT_AUTH_KEYS=%s\n' "$(test -e /root/.ssh/authorized_keys && echo present || echo absent)"
     printf 'CLOUD_INIT_SUDOERS=%s\n' "$(test -f /etc/sudoers.d/90-cloud-init-users && echo present || echo absent)"
   } >> "$detail_file"
 
