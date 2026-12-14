@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # plugins/30_docker_engine.sh - Batch 30 | required
-# Docker Engine official repo (GPG fingerprint check) + hardened daemon.json
+# Docker Engine official repo (GPG fpr verified), 29.x pin, hardened daemon.json
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -12,7 +12,7 @@ source "${SCRIPT_DIR}/lib/common.sh"
 PLUGIN_ID="30_docker_engine"
 PLUGIN_BATCH="30"
 PLUGIN_CRITICALITY="required"
-PLUGIN_DESCRIPTION="Docker Engine official repo (GPG fpr verified) and hardened daemon.json"
+PLUGIN_DESCRIPTION="Docker Engine >=29.3.1 (GPG fpr verified, 29.x pin) and hardened daemon.json"
 
 cmd_meta() {
   cat <<EOF
@@ -61,6 +61,16 @@ Components: stable
 Signed-By: /etc/apt/keyrings/docker.asc
 EOF
 
+  # Write Docker 29.x pin BEFORE apt install so initial install respects the pin (V4-P3-02)
+  if [[ "${HARDEN_PIN_DOCKER_29:-1}" -eq 1 ]]; then
+    cat <<'EOF' > /etc/apt/preferences.d/docker-major-pin
+Package: docker-ce docker-ce-cli docker-ce-rootless-extras
+Pin: version 5:29.*
+Pin-Priority: 1001
+EOF
+    ok "Pinned Docker packages to 29.x series before installation"
+  fi
+
   apt_retry update
   apt_retry install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 
@@ -97,7 +107,14 @@ EOF
   systemctl restart docker
 
   install -d -m 0750 /srv/compose /srv/data /srv/backups
-  info "Docker server version: $(docker version --format '{{.Server.Version}}')"
+
+  local installed_ver
+  installed_ver="$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)"
+  info "Docker server version: ${installed_ver}"
+  if [[ "${HARDEN_PIN_DOCKER_29:-1}" -eq 1 && ! "$installed_ver" =~ ^29\. ]]; then
+    err "Docker server version '${installed_ver}' does not match pinned 29.x series."
+    exit 1
+  fi
   ok "Docker Engine hardened and service running"
 }
 
@@ -105,7 +122,7 @@ cmd_verify() {
   local detail_file="$1"
   local status="PASS"
   local notes=()
-  local dver="missing"
+  local dver="missing" dsec="unknown"
 
   if [[ ! -f /etc/docker/daemon.json ]]; then
     status="NOT_APPLIED"
@@ -119,6 +136,33 @@ cmd_verify() {
     fi
     if command -v docker >/dev/null 2>&1; then
       dver="$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)"
+      dsec="$(docker info -f '{{.SecurityOptions}}' 2>/dev/null || true)"
+      if ! grep -q 'userns' <<< "$dsec"; then
+        status="FAIL"; notes+=("live-userns-not-active")
+      fi
+      if [[ -f /etc/apt/preferences.d/docker-major-pin && ! "$dver" =~ ^29\. ]]; then
+        if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+        notes+=("docker-ver!=29.x:${dver}")
+      fi
+    else
+      status="FAIL"; notes+=("docker-bin-missing")
+    fi
+    local d perm
+    for d in /srv/compose /srv/data /srv/backups; do
+      perm="$(stat -c '%a' "$d" 2>/dev/null || echo missing)"
+      if [[ "$perm" != "750" ]]; then
+        status="FAIL"; notes+=("${d}:${perm}!=750")
+      fi
+    done
+    # Ensure admin user is NOT in docker group (prevents passwordless root bypass)
+    local check_user="${SUDO_USER:-}"
+    if [[ -z "$check_user" && -r /var/lib/vps-hardening/admin_user ]]; then
+      check_user="$(cat /var/lib/vps-hardening/admin_user)"
+    fi
+    if [[ -n "$check_user" && "$check_user" != "root" ]] && id "$check_user" >/dev/null 2>&1; then
+      if id -nG "$check_user" | tr ' ' '\n' | grep -qx 'docker'; then
+        status="FAIL"; notes+=("admin-in-docker-group:${check_user}")
+      fi
     fi
   fi
 
@@ -129,6 +173,8 @@ cmd_verify() {
   {
     printf 'DOCKER_SERVICE=%s\n' "$(svc_state docker.service)"
     printf 'DOCKER_VERSION=%s\n' "$dver"
+    printf 'SECURITY_OPTIONS=%s\n' "$dsec"
+    stat -c '%a %n' /srv/compose /srv/data /srv/backups 2>&1 || true
     cat /etc/docker/daemon.json 2>/dev/null || true
   } >> "$detail_file"
 

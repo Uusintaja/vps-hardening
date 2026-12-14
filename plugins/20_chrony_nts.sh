@@ -81,29 +81,43 @@ cmd_verify() {
   local detail_file="$1"
   local status="PASS"
   local notes=()
-  local auth_out=""
+  local auth_out="" tracking_out="" sources_out=""
+  local nts_ok_cnt=0
 
   if [[ ! -f /etc/chrony/conf.d/00-nts.conf ]]; then
     status="NOT_APPLIED"
     notes+=("missing:00-nts.conf")
   else
+    if ! grep -q 'time.cloudflare.com' /etc/hosts 2>/dev/null || ! grep -q 'ptbtime1.ptb.de' /etc/hosts 2>/dev/null; then
+      status="DEGRADED"; notes+=("hosts-bootstrap-incomplete")
+    fi
     if [[ "$(svc_state chrony.service)" != "active" ]]; then
       status="FAIL"; notes+=("chrony!=active")
     else
       auth_out="$(chronyc -N authdata 2>/dev/null || true)"
-      if ! grep -q 'NTS' <<< "$auth_out"; then
-        status="DEGRADED"; notes+=("no-nts-peer-yet")
+      nts_ok_cnt="$(awk '$2 == "NTS" && $3 != "0" {c++} END {print c+0}' <<< "$auth_out")"
+      if (( nts_ok_cnt < 2 )); then
+        status="FAIL"; notes+=("nts_peers=${nts_ok_cnt}<2")
+      fi
+      tracking_out="$(chronyc tracking 2>/dev/null || true)"
+      sources_out="$(chronyc sources 2>/dev/null || true)"
+      if ! grep -q '^\^\*' <<< "$sources_out" || grep -qi 'Not synchronised' <<< "$tracking_out"; then
+        if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+        notes+=("not-synchronised")
       fi
     fi
   fi
 
-  local summary="chrony_nts=${status}"
+  local summary="chrony_nts=${status} (nts_peers=${nts_ok_cnt})"
   (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
 
   write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
   {
     printf 'CHRONY_SERVICE=%s\n' "$(svc_state chrony.service)"
+    printf 'NTS_OK_PEERS=%s\n' "$nts_ok_cnt"
     printf '%s\n' "$auth_out"
+    printf '%s\n' "$tracking_out"
+    printf '%s\n' "$sources_out"
   } >> "$detail_file"
 
   case "$status" in

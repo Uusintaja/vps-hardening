@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.0.0)
+# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.0.1)
 # ==============================================================================
 
 # Guard against double-sourcing
 [[ -n "${_VPS_HARDEN_COMMON_LOADED:-}" ]] && return 0
 _VPS_HARDEN_COMMON_LOADED=1
 
-HARDEN_VERSION="v4.0.0"
+HARDEN_VERSION="v4.0.1"
 
 # Pure ASCII logging helpers
 info() { printf '[INFO] %s\n' "$*"; }
@@ -18,6 +18,18 @@ err()  { printf '[ERROR] %s\n' "$*" >&2; }
 # safe_timeout: prevents timeout(1) from breaking script(1) PTY foreground pgrp
 safe_timeout() {
   timeout --foreground "$@" </dev/null
+}
+
+# validate_admin_username: strict non-root Linux username validator
+validate_admin_username() {
+  local user="${1:-}"
+  if [[ -z "$user" || "$user" == "root" ]]; then
+    return 1
+  fi
+  if [[ ! "$user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    return 1
+  fi
+  return 0
 }
 
 # sanitize_stream: strips ANSI escapes and redacts URL credentials, webhook URLs,
@@ -186,7 +198,7 @@ write_detail_header() {
       printf 'UTC=%s\n' "$(date -u +%FT%TZ)"
       printf 'STATUS=%s\n' "$status"
       printf 'SUMMARY=%s\n' "$summary"
-      printf '--- EVIDENCE ---\n'
+      printf '%s\n' '--- EVIDENCE ---'
     } > "$detail_file"
   )
 }

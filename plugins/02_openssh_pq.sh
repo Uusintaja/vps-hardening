@@ -12,7 +12,7 @@ source "${SCRIPT_DIR}/lib/common.sh"
 PLUGIN_ID="02_openssh_pq"
 PLUGIN_BATCH="00"
 PLUGIN_CRITICALITY="required"
-PLUGIN_DESCRIPTION="OpenSSH 10.0+ PQ KEX (mlkem768x25519-sha256), PermitRootLogin no, 10m rollback gate"
+PLUGIN_DESCRIPTION="OpenSSH 10.0+ PQ KEX (mlkem768x25519-sha256), explicit algos/penalties, 10m rollback"
 
 cmd_meta() {
   cat <<EOF
@@ -30,15 +30,53 @@ arm_ssh_rollback() {
   systemd-run --unit=ssh-rollback --on-active=600s "${backup_dir}/rollback.sh" >/dev/null
 }
 
-cmd_apply() {
+resolve_allow_users() {
   local allow_users="${HARDEN_ALLOW_USERS:-}"
-  if [[ -z "$allow_users" && -f /var/lib/vps-hardening/admin_user ]]; then
+  if [[ -z "$allow_users" && -r /var/lib/vps-hardening/admin_user ]]; then
     allow_users="$(cat /var/lib/vps-hardening/admin_user)"
   fi
+  # Self-contained fallback: derive from existing non-root sudo/wheel group members
   if [[ -z "$allow_users" ]]; then
-    err "No admin user found in /var/lib/vps-hardening/admin_user. Run 01_admin_sudo first or set HARDEN_ALLOW_USERS."
+    local derived=""
+    derived="$({
+      getent group sudo 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n'
+      getent group wheel 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n'
+    } | awk 'NF>0 && $0!="root"' | sort -u | tr '\n' ' ' | xargs || true)"
+    if [[ -n "$derived" ]]; then
+      warn "Derived AllowUsers from existing sudo/wheel members: ${derived}"
+      if tty_confirm "Proceed with AllowUsers='${derived}'?"; then
+        allow_users="$derived"
+      else
+        err "Aborted by operator; set HARDEN_ALLOW_USERS explicitly to override."
+        exit 1
+      fi
+    fi
+  fi
+
+  if [[ -z "$allow_users" ]]; then
+    err "No non-root admin user found (checked HARDEN_ALLOW_USERS, /var/lib/vps-hardening/admin_user, and sudo/wheel groups)."
     exit 1
   fi
+
+  # Validate every user in allow_users is non-root and exists
+  local u
+  for u in $allow_users; do
+    if ! validate_admin_username "$u"; then
+      err "Invalid username '${u}' in AllowUsers (root and malformed usernames are forbidden)."
+      exit 1
+    fi
+    if ! id "$u" >/dev/null 2>&1; then
+      err "AllowUsers entry '${u}' does not exist on this system."
+      exit 1
+    fi
+  done
+
+  printf '%s' "$allow_users"
+}
+
+cmd_apply() {
+  local allow_users
+  allow_users="$(resolve_allow_users)"
 
   local ssh_backup_dir="/root/.ssh-hardening-backup"
   rm -rf "$ssh_backup_dir"
@@ -115,13 +153,23 @@ HostKey /etc/ssh/ssh_host_ed25519_key
 HostKey /etc/ssh/ssh_host_rsa_key
 RequiredRSASize 3072
 KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com
-Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
-MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes256-ctr
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com
+HostKeyAlgorithms sk-ssh-ed25519-cert-v01@openssh.com,ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,sk-ssh-ed25519@openssh.com,ssh-ed25519,rsa-sha2-512,rsa-sha2-256
+PubkeyAcceptedAlgorithms sk-ssh-ed25519-cert-v01@openssh.com,ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,sk-ssh-ed25519@openssh.com,ssh-ed25519,rsa-sha2-512,rsa-sha2-256
+CASignatureAlgorithms sk-ssh-ed25519@openssh.com,ssh-ed25519,rsa-sha2-512,rsa-sha2-256
+
+# 4. Pre-auth PerSourcePenalties (exempt loopback for local tunnels)
+PerSourcePenalties authfail:10s noauth:2s grace-exceeded:30s min:15s max:5m overflow:permissive
+PerSourceNetBlockSize 32:64
+PerSourcePenaltyExemptList 127.0.0.0/8
 EOF
-  chmod 0600 /etc/ssh/sshd_config.d/00-hardening.conf
+  chmod 0644 /etc/ssh/sshd_config.d/00-hardening.conf
+  chown root:root /etc/ssh/sshd_config.d/00-hardening.conf
 
   if ! sshd -t; then
     err "sshd -t validation failed; rolling back immediately."
+    systemctl stop ssh-rollback.timer 2>/dev/null || true
     "${ssh_backup_dir}/rollback.sh"
     exit 1
   fi
@@ -164,6 +212,15 @@ cmd_verify() {
     if ! grep -qi '^kexalgorithms .*mlkem768x25519-sha256' <<< "$sshd_out"; then
       status="FAIL"; notes+=("missing:mlkem768x25519-sha256")
     fi
+    if ! grep -qi '^hostkeyalgorithms .*ssh-ed25519' <<< "$sshd_out"; then
+      status="FAIL"; notes+=("hostkeyalgorithms-missing")
+    fi
+    if ! grep -qi '^pubkeyacceptedalgorithms .*ssh-ed25519' <<< "$sshd_out"; then
+      status="FAIL"; notes+=("pubkeyacceptedalgorithms-missing")
+    fi
+    if ! grep -qi '^persourcepenalties ' <<< "$sshd_out"; then
+      status="FAIL"; notes+=("persourcepenalties-missing")
+    fi
     if [[ "$(svc_state ssh.service)" != "active" ]]; then
       status="FAIL"; notes+=("ssh.service!=active")
     fi
@@ -176,7 +233,7 @@ cmd_verify() {
   {
     printf 'SSH_SERVICE=%s\n' "$(svc_state ssh.service)"
     if command -v sshd >/dev/null 2>&1; then
-      sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|authenticationmethods|kexalgorithms|allowusers|allowtcpforwarding) ' || true
+      sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|authenticationmethods|kexalgorithms|hostkeyalgorithms|pubkeyacceptedalgorithms|casignaturealgorithms|persourcepenalties|allowusers|allowtcpforwarding) ' || true
     fi
   } >> "$detail_file"
 

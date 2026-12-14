@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# tests/run_all.sh - Non-destructive Debian test suite for v4.0.0 architecture
+# tests/run_all.sh - Non-destructive Debian test suite for v4.x architecture
 # ==============================================================================
 set -Eeuo pipefail
 
 TESTS_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "${TESTS_DIR}/.." && pwd)"
+# shellcheck source=../lib/common.sh
+source "${ROOT_DIR}/lib/common.sh"
 
 TOTAL_PASS=0
 TOTAL_FAIL=0
 FAILED_MODULES=()
 
 printf '======================================================\n'
-printf 'VPS Hardening v4.0.0 - Automated Verification Suite\n'
+printf 'VPS Hardening %s - Automated Verification Suite\n' "$HARDEN_VERSION"
 printf 'Root: %s\n' "$ROOT_DIR"
 printf '======================================================\n'
 

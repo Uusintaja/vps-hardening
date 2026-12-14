@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # plugins/40_restic_backup.sh - Batch 40 | optional
-# Zero-knowledge Restic backup + timers with fixed A10 rc=10 reachability probe
+# Zero-knowledge Restic backup + timers with fail-closed rclone & A10 probe
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -44,7 +44,8 @@ validate_restic_pass() {
 validate_rclone_conf() {
   local conf_file="${1:-/etc/restic/rclone.conf}"
   if [[ ! -e "$conf_file" && ! -L "$conf_file" ]]; then
-    return 2  # Not pre-seeded yet
+    err "Missing ${conf_file}. Upload rclone.conf (0600 root:root) and re-run: sudo ./harden.sh apply --only 40_restic_backup --force"
+    return 1
   fi
   if [[ ! -f "$conf_file" || -L "$conf_file" ]]; then
     err "${conf_file} must be a regular non-symlink file."
@@ -63,17 +64,9 @@ validate_rclone_conf() {
 cmd_apply() {
   install -d -m 0700 /etc/restic
 
+  # Fail-closed BEFORE enabling timers: both /etc/restic/pass and /etc/restic/rclone.conf must be valid (V4-P1-06)
   validate_restic_pass /etc/restic/pass
-
-  local rclone_rc=0
-  if validate_rclone_conf /etc/restic/rclone.conf; then
-    rclone_rc=0
-  else
-    rclone_rc=$?
-  fi
-  if [[ "$rclone_rc" -eq 1 ]]; then
-    exit 1
-  fi
+  validate_rclone_conf /etc/restic/rclone.conf
 
   if [[ ! -f /etc/restic/env ]]; then
     (
@@ -163,47 +156,44 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
-  systemctl daemon-reload
-  systemctl enable --now restic-backup.timer restic-check.timer
-
-  if [[ "$rclone_rc" -eq 2 ]]; then
-    warn "/etc/restic/rclone.conf not pre-seeded; timers installed, upload rclone.conf (0600) and re-run '--only 40_restic_backup --force' to initialize."
-    exit 0
-  fi
-
-  if [[ "${SKIP_NET_PREFLIGHT:-0}" -eq 1 ]]; then
-    warn "SKIP_NET_PREFLIGHT=1; skipping remote Restic repository probe/init."
-    exit 0
-  fi
-
-  # Fixed A10 probe: rc=0 (initialized), rc=10 (uninitialized), rc=1 (network/auth/timeout FAIL)
-  local probe_rc=0
-  if probe_restic_repo /etc/restic/env 15; then
-    probe_rc=0
-  else
-    probe_rc=$?
-  fi
-
-  if [[ "$probe_rc" -eq 0 ]]; then
-    ok "Remote Restic repository is reachable and already initialized."
-  elif [[ "$probe_rc" -eq 10 ]]; then
-    info "Remote storage reachable and repository not yet initialized (rc=10)."
-    if tty_confirm "Initialize remote Restic repository now (restic init)?"; then
-      bash -c 'set -a && source /etc/restic/env && restic init'
-      ok "Remote Restic repository initialized successfully"
+  if [[ "${SKIP_NET_PREFLIGHT:-0}" -ne 1 ]]; then
+    # Fixed A10 probe: rc=0 (initialized), rc=10 (uninitialized), rc=1 (network/auth/timeout FAIL)
+    local probe_rc=0
+    if probe_restic_repo /etc/restic/env 15; then
+      probe_rc=0
     else
-      warn "Skipped restic init by user choice."
+      probe_rc=$?
+    fi
+
+    if [[ "$probe_rc" -eq 0 ]]; then
+      ok "Remote Restic repository is reachable and already initialized."
+    elif [[ "$probe_rc" -eq 10 ]]; then
+      info "Remote storage reachable and repository not yet initialized (rc=10)."
+      if tty_confirm "Initialize remote Restic repository now (restic init)?"; then
+        bash -c 'set -a && source /etc/restic/env && restic init'
+        ok "Remote Restic repository initialized successfully"
+      else
+        err "Repository not initialized; aborting fail-closed without enabling broken timers."
+        exit 1
+      fi
+    else
+      err "Remote Restic repository probe failed (network/timeout/auth error); check proxy and /etc/restic/rclone.conf."
+      exit 1
     fi
   else
-    err "Remote Restic repository probe failed (network/timeout/auth error); check proxy and /etc/restic/rclone.conf."
-    exit 1
+    warn "SKIP_NET_PREFLIGHT=1; skipping remote Restic repository probe/init."
   fi
+
+  systemctl daemon-reload
+  systemctl enable --now restic-backup.timer restic-check.timer
+  ok "Restic backup and weekly check timers enabled"
 }
 
 cmd_verify() {
   local detail_file="$1"
   local status="PASS"
   local notes=()
+  local repo_probe="skipped"
 
   if [[ ! -f /etc/systemd/system/restic-backup.timer || ! -x /usr/local/sbin/vps-backup.sh ]]; then
     status="NOT_APPLIED"
@@ -212,25 +202,44 @@ cmd_verify() {
     if [[ ! -f /etc/restic/pass ]]; then
       status="FAIL"; notes+=("missing:/etc/restic/pass")
     fi
+    if [[ ! -f /etc/restic/rclone.conf ]]; then
+      status="FAIL"; notes+=("missing:/etc/restic/rclone.conf")
+    fi
     if [[ "$(svc_state restic-backup.timer)" != "active" ]]; then
-      status="DEGRADED"; notes+=("backup-timer!=active")
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("backup-timer!=active")
     fi
     if [[ "$(svc_state restic-check.timer)" != "active" ]]; then
-      status="DEGRADED"; notes+=("check-timer!=active")
-    fi
-    if [[ ! -f /etc/restic/rclone.conf ]]; then
       if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
-      notes+=("rclone.conf-not-uploaded")
+      notes+=("check-timer!=active")
+    fi
+    if [[ -f /etc/restic/env && -f /etc/restic/pass && -f /etc/restic/rclone.conf && "${SKIP_NET_PREFLIGHT:-0}" -ne 1 ]]; then
+      local prc=0
+      if probe_restic_repo /etc/restic/env 10; then
+        prc=0
+      else
+        prc=$?
+      fi
+      case "$prc" in
+        0)  repo_probe="reachable-initialized" ;;
+        10) repo_probe="reachable-uninitialized"
+            if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+            notes+=("repo-uninitialized") ;;
+        *)  repo_probe="unreachable-or-auth-error"
+            status="FAIL"
+            notes+=("repo-probe-failed") ;;
+      esac
     fi
   fi
 
-  local summary="restic_backup=${status}"
+  local summary="restic_backup=${status} (repo=${repo_probe})"
   (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
 
   write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
   {
     printf 'BACKUP_TIMER=%s\n' "$(svc_state restic-backup.timer)"
     printf 'CHECK_TIMER=%s\n' "$(svc_state restic-check.timer)"
+    printf 'REPO_PROBE=%s\n' "$repo_probe"
     ls -la /etc/restic/pass /etc/restic/env /etc/restic/rclone.conf 2>&1 || true
   } >> "$detail_file"
 

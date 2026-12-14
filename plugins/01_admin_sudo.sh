@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # plugins/01_admin_sudo.sh - Batch 00 | required
-# Non-root admin account, SSH pubkey, hardened sudoers, pam_wheel, sudo logrotate
+# Non-root admin account, SSH pubkey, cloud-user cleanup, sudoers, pam_wheel
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -12,7 +12,7 @@ source "${SCRIPT_DIR}/lib/common.sh"
 PLUGIN_ID="01_admin_sudo"
 PLUGIN_BATCH="00"
 PLUGIN_CRITICALITY="required"
-PLUGIN_DESCRIPTION="Non-root admin user, SSH authorized_keys, hardened sudoers and pam_wheel"
+PLUGIN_DESCRIPTION="Non-root admin user, cloud-user cleanup, hardened sudoers and pam_wheel"
 
 cmd_meta() {
   cat <<EOF
@@ -25,10 +25,15 @@ EOF
 
 cmd_apply() {
   local admin_user="${HARDEN_ADMIN_USER:-}"
-  if [[ -z "$admin_user" ]]; then
+  if [[ -n "$admin_user" ]]; then
+    if ! validate_admin_username "$admin_user"; then
+      err "Invalid HARDEN_ADMIN_USER='${admin_user}'. Must be lowercase [a-z_][a-z0-9_-]{0,31} and not 'root'."
+      exit 1
+    fi
+  else
     while true; do
       tty_read admin_user "Enter non-root admin username to create/configure: " 0 0 || exit 2
-      if [[ "$admin_user" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "$admin_user" != "root" ]]; then
+      if validate_admin_username "$admin_user"; then
         break
       fi
       warn "Invalid username '${admin_user}'. Use lowercase letters/digits/_/- and not 'root'."
@@ -73,7 +78,29 @@ cmd_apply() {
     done
   fi
 
-  # Persist chosen admin username for Batch 00 SSH plugin AllowUsers
+  # Interactive cleanup of default cloud account 'debian' and 90-cloud-init-users
+  if id debian >/dev/null 2>&1 && [[ "$admin_user" != "debian" ]]; then
+    if tty_confirm "Detected default cloud user 'debian'. Remove user 'debian' and /etc/sudoers.d/90-cloud-init-users?"; then
+      userdel -r debian || true
+      rm -f /etc/sudoers.d/90-cloud-init-users
+      ok "Removed default cloud user 'debian' and 90-cloud-init-users"
+    fi
+  elif [[ -f /etc/sudoers.d/90-cloud-init-users ]]; then
+    if tty_confirm "Detected /etc/sudoers.d/90-cloud-init-users. Remove it now?"; then
+      rm -f /etc/sudoers.d/90-cloud-init-users
+      ok "Removed /etc/sudoers.d/90-cloud-init-users"
+    fi
+  fi
+
+  # Inventory other sudo group members so operator knows about legacy admin accounts
+  local other_sudo
+  other_sudo="$(getent group sudo 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n' | grep -v "^${admin_user}$" | grep -v '^$' || true)"
+  if [[ -n "$other_sudo" ]]; then
+    warn "Other existing users in 'sudo' group besides '${admin_user}': ${other_sudo//$'\n'/, }"
+    warn "Review whether they should remain in 'sudo' or be included via HARDEN_ALLOW_USERS."
+  fi
+
+  # Persist chosen admin username for Batch 00 SSH plugin default AllowUsers
   install -d -m 0700 /var/lib/vps-hardening
   printf '%s\n' "$admin_user" > /var/lib/vps-hardening/admin_user
   chmod 0600 /var/lib/vps-hardening/admin_user
@@ -143,10 +170,14 @@ cmd_verify() {
     if [[ -f /var/lib/vps-hardening/admin_user ]]; then
       local u
       u="$(cat /var/lib/vps-hardening/admin_user)"
-      if ! id "$u" >/dev/null 2>&1; then
+      if ! validate_admin_username "$u" || ! id "$u" >/dev/null 2>&1; then
         status="FAIL"
-        notes+=("admin-missing:${u}")
+        notes+=("admin-invalid-or-missing:${u}")
       fi
+    fi
+    if [[ -f /etc/sudoers.d/90-cloud-init-users ]]; then
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("90-cloud-init-users-present")
     fi
   fi
 
@@ -157,6 +188,8 @@ cmd_verify() {
   {
     ls -la /etc/sudoers.d/99-hardening /var/log/sudo.log 2>&1 || true
     grep -E 'pam_wheel' /etc/pam.d/su 2>/dev/null || true
+    printf 'SUDO_GROUP=%s\n' "$(getent group sudo 2>/dev/null || echo unknown)"
+    printf 'CLOUD_INIT_SUDOERS=%s\n' "$(test -f /etc/sudoers.d/90-cloud-init-users && echo present || echo absent)"
   } >> "$detail_file"
 
   case "$status" in

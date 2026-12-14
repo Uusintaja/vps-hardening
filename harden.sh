@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# harden.sh (v4.0.0) - Thin Orchestrator for Plugin-Based VPS Hardening System
+# harden.sh (v4.0.1) - Thin Orchestrator for Plugin-Based VPS Hardening System
 # Pure ASCII English CLI | Subprocess Plugin Isolation | Independent Verify
 # ==============================================================================
 set -Eeuo pipefail
@@ -33,9 +33,9 @@ Usage: harden.sh <command> [options]
 
 Commands:
   apply     Run hardening plugins in strict numeric batch order (00 -> 10 -> 20 -> 30 -> 40)
-  verify    Run independent read-only live verification (order-independent, dual human/agent output)
-  status    Show saved plugin execution states and latest run summaries (read-only, no lock)
-  list      List all discovered plugins with batch and criticality metadata (read-only, no lock)
+  verify    Run independent read-only live verification (writes isolated evidence bundle only)
+  status    Show saved plugin execution states and latest run summaries (zero disk writes, no lock)
+  list      List all discovered plugins with batch and criticality metadata (zero disk writes, no lock)
 
 Options for 'apply':
   --batch <NN>      Run only plugins in numeric batch NN (e.g. 00, 10, 20, 30, 40)
@@ -44,7 +44,7 @@ Options for 'apply':
   --dry-run         Print execution plan without mutating system state
 
 Options for 'verify':
-  --strict          Treat NOT_APPLIED on required plugins as FAIL (for final post-reboot sign-off)
+  --strict          Final sign-off gate: required NOT_APPLIED -> FAIL (rc=1); required DEGRADED -> rc=2
   --only <id>       Verify only a single plugin by PLUGIN_ID
 
 General:
@@ -53,7 +53,7 @@ EOF
 }
 
 # Discover and validate plugin metadata safely in a subshell
-# Outputs tab-separated: BATCH \t FILE \t ID \t CRITICALITY \t DESCRIPTION
+# Outputs tab-separated: BATCH \t FILE \t FPATH \t ID \t CRITICALITY \t DESCRIPTION
 discover_plugins() {
   local f=""
   local meta_out=""
@@ -137,8 +137,28 @@ cmd_list() {
 }
 
 cmd_status() {
+  # Fail-closed if state directory exists but cannot be traversed/read (e.g. non-root reading 0700 dir)
+  if [[ -e "$STATE_DIR" && ( ! -r "$STATE_DIR" || ! -x "$STATE_DIR" ) ]]; then
+    err "Cannot read state directory ${STATE_DIR} (permission denied). Run with sudo: sudo ./harden.sh status"
+    return 1
+  fi
+
   local plugins_tsv
   plugins_tsv="$(discover_plugins)"
+
+  # Pre-check readability of any existing state files before printing misleading PENDING
+  local unreadable=0
+  while IFS=$'\t' read -r batch fname fpath pid crit desc; do
+    [[ -z "$pid" ]] && continue
+    if [[ -e "${STATE_DIR}/${pid}.env" && ! -r "${STATE_DIR}/${pid}.env" ]]; then
+      err "Cannot read state file ${STATE_DIR}/${pid}.env (permission denied). Run with sudo: sudo ./harden.sh status"
+      unreadable=1
+    fi
+  done <<< "$plugins_tsv"
+  if [[ "$unreadable" -ne 0 ]]; then
+    return 1
+  fi
+
   printf '=== Plugin Execution State (%s) ===\n' "$STATE_DIR"
   printf '%-6s %-26s %-10s %-10s %s\n' "BATCH" "PLUGIN_ID" "LEVEL" "STATUS" "UPDATED_UTC"
   printf '%-6s %-26s %-10s %-10s %s\n' "-----" "-------------------------" "---------" "---------" "-----------"
@@ -146,17 +166,19 @@ cmd_status() {
     [[ -z "$pid" ]] && continue
     local st="PENDING" upd="-"
     if [[ -f "${STATE_DIR}/${pid}.env" ]]; then
-      st="$(awk -F= '$1=="STATUS"{print $2}' "${STATE_DIR}/${pid}.env" 2>/dev/null || echo PENDING)"
+      st="$(awk -F= '$1=="STATUS"{print $2}' "${STATE_DIR}/${pid}.env" 2>/dev/null || echo UNKNOWN)"
       upd="$(awk -F= '$1=="UPDATED_UTC"{print $2}' "${STATE_DIR}/${pid}.env" 2>/dev/null || echo -)"
+      st="${st:-UNKNOWN}"
+      upd="${upd:--}"
     fi
     printf '%-6s %-26s %-10s %-10s %s\n' "$batch" "$pid" "$crit" "$st" "$upd"
   done <<< "$plugins_tsv"
 
-  if [[ -f "${LOG_BASE}/latest-apply/summary.env" ]]; then
+  if [[ -r "${LOG_BASE}/latest-apply/summary.env" ]]; then
     printf '\n=== Latest Apply Summary (%s/latest-apply/summary.env) ===\n' "$LOG_BASE"
     cat "${LOG_BASE}/latest-apply/summary.env"
   fi
-  if [[ -f "${LOG_BASE}/latest-verify/summary.env" ]]; then
+  if [[ -r "${LOG_BASE}/latest-verify/summary.env" ]]; then
     printf '\n=== Latest Verify Summary (%s/latest-verify/summary.env) ===\n' "$LOG_BASE"
     cat "${LOG_BASE}/latest-verify/summary.env"
   fi
@@ -192,7 +214,7 @@ run_system_posture_check() {
     printf 'KERNEL=%s\n' "$(uname -r)"
     printf 'UPTIME=%s\n' "$(uptime -p 2>/dev/null || echo unknown)"
     printf 'REBOOT_REQUIRED=%s\n' "$reboot_flag"
-    printf '--- LISTENING_SOCKETS ---\n'
+    printf '%s\n' '--- LISTENING_SOCKETS ---'
     printf '%s\n' "$ports" | sanitize_stream
   } >> "$detail_file"
 
@@ -312,6 +334,9 @@ cmd_verify() {
   if (( req_fail > 0 )); then
     overall="FAIL"
     exit_rc=1
+  elif (( strict == 1 && req_deg > 0 )); then
+    overall="FAIL_DEGRADED"
+    exit_rc=2
   elif (( req_na > 0 )); then
     overall="INCOMPLETE"
     exit_rc=0
@@ -321,7 +346,7 @@ cmd_verify() {
   fi
 
   local latest_apply_id="NONE"
-  if [[ -f "${LOG_BASE}/latest-apply/summary.env" ]]; then
+  if [[ -r "${LOG_BASE}/latest-apply/summary.env" ]]; then
     latest_apply_id="$(awk -F= '$1=="RUN_ID"{print $2}' "${LOG_BASE}/latest-apply/summary.env" 2>/dev/null || echo NONE)"
   fi
 
@@ -358,8 +383,8 @@ cmd_verify() {
     printf '[OPTIONAL]\n'
     printf '%s\n' "${human_opt_rows[@]}"
   fi
-  printf 'OVERALL: %s (req: %d pass / %d fail / %d not_applied; opt: %d pass / %d fail / %d degraded)\n' \
-    "$overall" "$req_pass" "$req_fail" "$req_na" "$opt_pass" "$opt_fail" "$opt_deg"
+  printf 'OVERALL: %s (req: %d pass / %d fail / %d degraded / %d not_applied; opt: %d pass / %d fail / %d degraded)\n' \
+    "$overall" "$req_pass" "$req_fail" "$req_deg" "$req_na" "$opt_pass" "$opt_fail" "$opt_deg"
   printf 'AGENT_EVIDENCE_DIR: %s\n' "$RUN_DIR"
 
   return "$exit_rc"
@@ -413,6 +438,12 @@ on_apply_exit() {
   return "$rc"
 }
 
+print_batch00_handoff() {
+  printf '\n'
+  warn "Batch 00 (root bootstrap & SSH hardening) is complete."
+  warn "Recommended next step: verify SSH login as your new admin user in a second terminal, reboot if kernel was upgraded, then run: sudo ./harden.sh apply"
+}
+
 cmd_apply() {
   local filter_batch=""
   local only_id=""
@@ -445,7 +476,7 @@ cmd_apply() {
       [[ -n "$filter_batch" && "$batch" != "$filter_batch" ]] && continue
       [[ -n "$only_id" && "$pid" != "$only_id" ]] && continue
       local cur_st="PENDING"
-      if [[ -f "${STATE_DIR}/${pid}.env" ]]; then
+      if [[ -r "${STATE_DIR}/${pid}.env" ]]; then
         cur_st="$(awk -F= '$1=="STATUS"{print $2}' "${STATE_DIR}/${pid}.env" 2>/dev/null || echo PENDING)"
       fi
       local action="RUN"
@@ -486,9 +517,7 @@ cmd_apply() {
 
     # Batch 00 -> Batch 10 handoff check during full run
     if [[ -z "$filter_batch" && -z "$only_id" && "$batch00_ran" -eq 1 && "$batch" != "00" && "$prev_batch" == "00" ]]; then
-      printf '\n'
-      warn "Batch 00 (root bootstrap & SSH hardening) is complete."
-      warn "Recommended next step: verify SSH login as your new admin user in a second terminal, reboot if kernel was upgraded, then run: sudo ./harden.sh apply"
+      print_batch00_handoff
       RUN_OUTCOME="PASS"
       return 0
     fi
@@ -585,6 +614,11 @@ cmd_apply() {
     err "No plugins matched the requested filter."
     RUN_OUTCOME="FAILED"
     return 2
+  fi
+
+  # Also print Batch 00 handoff reminder when invoked explicitly via --batch 00
+  if [[ "$filter_batch" == "00" && "$batch00_ran" -eq 1 ]]; then
+    print_batch00_handoff
   fi
 
   if (( OPTIONAL_FAIL > 0 )); then

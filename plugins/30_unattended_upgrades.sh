@@ -12,7 +12,7 @@ source "${SCRIPT_DIR}/lib/common.sh"
 PLUGIN_ID="30_unattended_upgrades"
 PLUGIN_BATCH="30"
 PLUGIN_CRITICALITY="required"
-PLUGIN_DESCRIPTION="Automatic security upgrades, Docker origin/pinning, and journald limits"
+PLUGIN_DESCRIPTION="Automatic security upgrades, Docker origin, APT health hook, journald limits"
 
 cmd_meta() {
   cat <<EOF
@@ -42,15 +42,6 @@ Unattended-Upgrade::Origins-Pattern {
     "origin=Docker,label=Docker CE";
 };
 EOF
-
-  if [[ "${HARDEN_PIN_DOCKER_29:-1}" -eq 1 ]]; then
-    cat <<'EOF' > /etc/apt/preferences.d/docker-major-pin
-Package: docker-ce docker-ce-cli docker-ce-rootless-extras
-Pin: version 5:29.*
-Pin-Priority: 1001
-EOF
-    ok "Pinned Docker packages to 29.x series"
-  fi
 
   cat <<'EOF' > /usr/local/sbin/check-apt-upgrade.sh
 #!/usr/bin/env bash
@@ -106,23 +97,45 @@ cmd_verify() {
   local detail_file="$1"
   local status="PASS"
   local notes=()
+  local dry_run_status="skipped"
 
   if [[ ! -f /etc/apt/apt.conf.d/20auto-upgrades || ! -f /etc/systemd/journald.conf.d/00-limits.conf ]]; then
     status="NOT_APPLIED"
     notes+=("missing:auto-upgrades-or-journald")
   else
+    if [[ ! -f /etc/apt/apt.conf.d/51-custom-reboot ]]; then
+      status="FAIL"; notes+=("missing:51-custom-reboot")
+    fi
+    if [[ ! -f /etc/apt/apt.conf.d/52-docker-origin ]]; then
+      status="FAIL"; notes+=("missing:52-docker-origin")
+    fi
+    if [[ "$(svc_state apt-daily.timer)" != "active" ]]; then
+      status="FAIL"; notes+=("apt-daily.timer!=active")
+    fi
     if [[ "$(svc_state apt-daily-upgrade.timer)" != "active" ]]; then
       status="FAIL"; notes+=("apt-daily-upgrade.timer!=active")
     fi
+    if command -v unattended-upgrade >/dev/null 2>&1; then
+      if safe_timeout 20 unattended-upgrade --dry-run >/dev/null 2>&1; then
+        dry_run_status="pass"
+      else
+        dry_run_status="fail"
+        status="FAIL"; notes+=("unattended-upgrade-dry-run-failed")
+      fi
+    fi
   fi
 
-  local summary="unattended_upgrades=${status}"
+  local summary="unattended_upgrades=${status} (dry_run=${dry_run_status})"
   (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
 
   write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
   {
+    printf 'APT_DAILY_TIMER=%s\n' "$(svc_state apt-daily.timer)"
     printf 'APT_DAILY_UPGRADE_TIMER=%s\n' "$(svc_state apt-daily-upgrade.timer)"
+    printf 'DRY_RUN=%s\n' "$dry_run_status"
     cat /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null || true
+    cat /etc/apt/apt.conf.d/51-custom-reboot 2>/dev/null || true
+    cat /etc/apt/apt.conf.d/52-docker-origin 2>/dev/null || true
     cat /etc/systemd/journald.conf.d/00-limits.conf 2>/dev/null || true
   } >> "$detail_file"
 

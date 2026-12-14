@@ -191,12 +191,15 @@ cmd_verify() {
   local detail_file="$1"
   local status="PASS"
   local notes=()
-  local dig_ad="" resolv_attrs=""
+  local dig_ad="" dig_bad="" dig_reg="" resolv_attrs=""
 
   if [[ ! -f /etc/unbound/unbound.conf.d/00-hardening.conf ]]; then
     status="NOT_APPLIED"
     notes+=("missing:00-hardening.conf")
   else
+    if ! grep -q 'forward-tls-upstream: yes' /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null; then
+      status="FAIL"; notes+=("dot-upstream-missing")
+    fi
     if [[ "$(svc_state unbound.service)" != "active" ]]; then
       status="FAIL"; notes+=("unbound!=active")
     fi
@@ -212,6 +215,15 @@ cmd_verify() {
       if ! grep -q 'flags:.* ad' <<< "$dig_ad"; then
         status="FAIL"; notes+=("dnssec-ad-missing")
       fi
+      dig_bad="$(dig @127.0.0.1 dnssec-failed.org +time=4 +tries=2 2>/dev/null | grep -E 'status:' || true)"
+      if ! grep -q 'status: SERVFAIL' <<< "$dig_bad"; then
+        status="FAIL"; notes+=("dnssec-failed-not-servfail")
+      fi
+      dig_reg="$(dig @127.0.0.1 registry-1.docker.io +short +time=4 +tries=2 2>/dev/null || true)"
+      if [[ -z "$dig_reg" ]]; then
+        if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+        notes+=("docker-registry-dns-failed")
+      fi
     fi
   fi
 
@@ -223,7 +235,9 @@ cmd_verify() {
     printf 'UNBOUND_SERVICE=%s\n' "$(svc_state unbound.service)"
     printf 'RESOLV_ATTRS=%s\n' "${resolv_attrs:-unknown}"
     cat /etc/resolv.conf 2>/dev/null || true
-    printf '%s\n' "$dig_ad"
+    printf 'DIG_AD=%s\n' "$dig_ad"
+    printf 'DIG_BAD=%s\n' "$dig_bad"
+    printf 'DIG_REGISTRY=%s\n' "${dig_reg//$'\n'/ }"
   } >> "$detail_file"
 
   case "$status" in

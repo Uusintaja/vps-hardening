@@ -90,7 +90,8 @@ cmd_verify() {
     if ! grep -q '^/dev/zram' <<< "$swap_out"; then
       status="DEGRADED"; notes+=("zram0-not-active")
     fi
-    if grep -vq '^/dev/zram' <<< "$(printf '%s\n' "$swap_out" | awk 'NF>0{print $1}')"; then
+    # Guard against empty swap_out false positive (V4-P2-01)
+    if [[ -n "$swap_out" ]] && awk 'NF>0 && $1 !~ /^\/dev\/zram/ {found=1} END{exit !found}' <<< "$swap_out"; then
       status="FAIL"; notes+=("disk-swap-still-active")
     fi
   fi

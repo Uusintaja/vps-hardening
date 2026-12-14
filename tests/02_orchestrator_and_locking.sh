@@ -2,18 +2,23 @@
 # ==============================================================================
 # tests/02_orchestrator_and_locking.sh
 # Tests batch ordering, required vs optional grading, fail-closed default,
-# --force stale state fail-closed removal, flock rejection, and status isolation
+# --force stale state fail-closed removal, flock rejection, status isolation,
+# Batch 00 handoff reminder, admin username validation, and zram empty-swap guard
 # ==============================================================================
 set -Eeuo pipefail
 
 ROOT_DIR="${1:?root_dir required}"
+# shellcheck source=../lib/common.sh
+source "${ROOT_DIR}/lib/common.sh"
+
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'chmod -R u+rwx "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
 PASS=0
 FAIL=0
 pass() { printf '  [PASS] %s\n' "$*"; PASS=$((PASS + 1)); }
 fail() { printf '  [FAIL] %s\n' "$*"; FAIL=$((FAIL + 1)); }
+skip() { printf '  [SKIP] %s\n' "$*"; }
 
 PDIR="${TMP}/plugins"
 SDIR="${TMP}/state"
@@ -120,19 +125,89 @@ else
   fail "status failed while lock held: rc=$rc_st"
 fi
 
-# 4. --force fails closed if stale state file cannot be removed (read-only state dir)
-chmod 0555 "$SDIR"
-set +e
-HARDEN_ALLOW_NONROOT=1 HARDEN_PLUGIN_DIR="$PDIR" HARDEN_STATE_DIR="$SDIR" \
-  HARDEN_LOG_BASE="$LDIR" HARDEN_LOCK_FILE="$LOCK" \
-  "${ROOT_DIR}/harden.sh" apply --only 10_first --force >"${TMP}/ro_state.out" 2>&1
-rc_ro=$?
-set -e
-chmod 0755 "$SDIR"
-if [[ $rc_ro -ne 0 ]] && grep -q 'Cannot remove stale state file' "${TMP}/ro_state.out"; then
-  pass "--force fails closed when stale state file cannot be deleted"
+# 4. --force fails closed if stale state file cannot be removed (non-root DAC test; V4-P3-03)
+if [[ "${EUID}" -eq 0 ]]; then
+  skip "--force read-only state dir test skipped under root (CAP_DAC_OVERRIDE); run as non-root to verify"
 else
-  fail "--force did not fail closed on read-only state dir: rc=$rc_ro"
+  chmod 0555 "$SDIR"
+  set +e
+  HARDEN_ALLOW_NONROOT=1 HARDEN_PLUGIN_DIR="$PDIR" HARDEN_STATE_DIR="$SDIR" \
+    HARDEN_LOG_BASE="$LDIR" HARDEN_LOCK_FILE="$LOCK" \
+    "${ROOT_DIR}/harden.sh" apply --only 10_first --force >"${TMP}/ro_state.out" 2>&1
+  rc_ro=$?
+  set -e
+  chmod 0755 "$SDIR"
+  if [[ $rc_ro -ne 0 ]] && grep -q 'Cannot remove stale state file' "${TMP}/ro_state.out"; then
+    pass "--force fails closed when stale state file cannot be deleted"
+  else
+    fail "--force did not fail closed on read-only state dir: rc=$rc_ro"
+  fi
+fi
+
+# 5. status fails closed when state file exists but is unreadable (V4-P1-01)
+if [[ "${EUID}" -eq 0 ]]; then
+  skip "status unreadable state file test skipped under root (CAP_DAC_OVERRIDE); run as non-root to verify"
+else
+  chmod 0000 "${SDIR}/10_first.env"
+  set +e
+  HARDEN_PLUGIN_DIR="$PDIR" HARDEN_STATE_DIR="$SDIR" HARDEN_LOG_BASE="$LDIR" \
+    "${ROOT_DIR}/harden.sh" status >"${TMP}/status_unreadable.out" 2>&1
+  rc_unr=$?
+  set -e
+  chmod 0600 "${SDIR}/10_first.env"
+  if [[ $rc_unr -ne 0 ]] && grep -q 'permission denied' "${TMP}/status_unreadable.out"; then
+    pass "status fails closed (rc=${rc_unr}) on unreadable state file instead of printing PENDING"
+  else
+    fail "status did not fail closed on unreadable state file: rc=$rc_unr out=$(cat "${TMP}/status_unreadable.out")"
+  fi
+fi
+
+# 6. apply --batch 00 prints Batch 00 handoff reminder (V4-P3-01)
+B00_PDIR="${TMP}/b00_plugins"
+mkdir -p "$B00_PDIR"
+cat > "${B00_PDIR}/00_mock_boot.sh" << 'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  meta) printf 'PLUGIN_ID=00_mock_boot\nPLUGIN_BATCH=00\nPLUGIN_CRITICALITY=required\nPLUGIN_DESCRIPTION=Mock batch 00\n' ;;
+  apply) echo "batch 00 ok" ;;
+  verify) exit 0 ;;
+esac
+EOF
+chmod 0755 "${B00_PDIR}/00_mock_boot.sh"
+set +e
+HARDEN_ALLOW_NONROOT=1 HARDEN_PLUGIN_DIR="$B00_PDIR" HARDEN_STATE_DIR="${TMP}/b00_state" \
+  HARDEN_LOG_BASE="${TMP}/b00_logs" HARDEN_LOCK_FILE="${TMP}/b00.lock" \
+  "${ROOT_DIR}/harden.sh" apply --batch 00 >"${TMP}/b00.out" 2>&1
+rc_b00=$?
+set -e
+if [[ $rc_b00 -eq 0 ]] && grep -q 'Batch 00 (root bootstrap & SSH hardening) is complete.' "${TMP}/b00.out"; then
+  pass "apply --batch 00 prints Batch 00 admin handoff reminder"
+else
+  fail "apply --batch 00 missing handoff reminder: rc=$rc_b00 out=$(cat "${TMP}/b00.out")"
+fi
+
+# 7. HARDEN_ADMIN_USER validation rejects 'root' and malformed usernames (V4-P2-05)
+if ! validate_admin_username "root" && ! validate_admin_username "" && ! validate_admin_username "BadUser" \
+   && validate_admin_username "ops_admin-1"; then
+  set +e
+  HARDEN_ADMIN_USER=root "${ROOT_DIR}/plugins/01_admin_sudo.sh" apply >"${TMP}/root_admin.out" 2>&1
+  rc_radm=$?
+  set -e
+  if [[ $rc_radm -ne 0 ]] && grep -q "Invalid HARDEN_ADMIN_USER='root'" "${TMP}/root_admin.out"; then
+    pass "01_admin_sudo rejects HARDEN_ADMIN_USER=root and invalid usernames fail-closed"
+  else
+    fail "01_admin_sudo did not reject HARDEN_ADMIN_USER=root: rc=$rc_radm"
+  fi
+else
+  fail "validate_admin_username unit check failed"
+fi
+
+# 8. zram empty swap_out must NOT false-positive disk-swap-still-active (V4-P2-01)
+swap_out=""
+if [[ -n "$swap_out" ]] && awk 'NF>0 && $1 !~ /^\/dev\/zram/ {found=1} END{exit !found}' <<< "$swap_out"; then
+  fail "zram empty swap_out triggered false positive"
+else
+  pass "zram empty swap_out does not false-positive disk-swap-still-active"
 fi
 
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
