@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 01_vps_bootstrap_ssh.sh (v3.3.0 - 轻量架构重构版)
+# 01_vps_bootstrap_ssh.sh (v3.3.1 - Vendor 1 核验补丁版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 1 (Phase 0 + Phase 1)
 #
 # v3.0 核心升级（基于实机测试与两轮独立盲审）：
@@ -23,7 +23,7 @@ export SYSTEMD_PAGER=""
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
-SCRIPT_VERSION="v3.3.0"
+SCRIPT_VERSION="v3.3.1"
 STARTED_UTC="$(date -u +%FT%TZ)"
 RUN_LOG_BASE="${VPS_HARDEN_LOG_BASE:-/var/log/vps-hardening}"
 RUN_DIR=""
@@ -37,13 +37,19 @@ init_run_logging() {
     local ts
     ts="$(date -u +%Y%m%dT%H%M%SZ)"
     RUN_DIR="${RUN_LOG_BASE}/01-${ts}-pid$$"
-    install -d -m 0700 "$RUN_LOG_BASE" "$RUN_DIR" 2>/dev/null || true
-    if [[ -d "$RUN_DIR" && -w "$RUN_DIR" ]]; then
-      EVENTS_LOG="${RUN_DIR}/events.log"
-      SUMMARY_FILE="${RUN_DIR}/summary.env"
-      (umask 077; : > "$EVENTS_LOG") 2>/dev/null || true
+    if ! install -d -m 0700 "$RUN_LOG_BASE" "$RUN_DIR" 2>/dev/null || [[ ! -w "$RUN_DIR" ]]; then
+      printf "\033[1;33m[WARN]\033[0m 无法创建持久化日志目录 %s，尝试降级至 /run...\n" "$RUN_DIR" >&2
+      RUN_DIR="/run/vps-hardening-01-${ts}-pid$$"
+      if ! install -d -m 0700 "$RUN_DIR" 2>/dev/null || [[ ! -w "$RUN_DIR" ]]; then
+        printf "\033[0;31m[ERROR]\033[0m 无法创建任何可写运行日志目录，fail-closed 中止。\n" >&2
+        exit 1
+      fi
+    else
       ln -sfn "$RUN_DIR" "${RUN_LOG_BASE}/latest-01" 2>/dev/null || true
     fi
+    EVENTS_LOG="${RUN_DIR}/events.log"
+    SUMMARY_FILE="${RUN_DIR}/summary.env"
+    (umask 077; : > "$EVENTS_LOG")
   fi
 }
 
@@ -119,16 +125,20 @@ pause_confirm() {
       return 2
     fi
   fi
-  [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]
+  if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+    return 0
+  fi
+  return 1
 }
 
 confirm_guard() {
   local prompt="$1"
   local rc=0
-  set +e
-  pause_confirm "$prompt"
-  rc=$?
-  set -e
+  if pause_confirm "$prompt"; then
+    rc=0
+  else
+    rc=$?
+  fi
   if [[ "$rc" -eq 2 ]]; then
     RUN_OUTCOME="FAILED"
     exit 2

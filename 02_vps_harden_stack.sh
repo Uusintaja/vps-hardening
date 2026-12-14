@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 02_vps_harden_stack.sh (v3.3.0 - 轻量架构重构版)
+# 02_vps_harden_stack.sh (v3.3.1 - Vendor 1 核验补丁版)
 # Debian 13 "Trixie" (x86_64) 安全加固 - 阶段 2 (Phase 2 ~ Phase 6)
 #
 # v3.3.0 核心架构：
@@ -8,8 +8,8 @@
 #      - 默认自动跳过已完成阶段，从上次失败点直接续跑；
 #      - 支持 --status（只读状态）与 --force-phase <phase|all>（显式重跑）。
 #   2. 内置持久化脱敏运行目录（/var/log/vps-hardening/02-<UTC>-pid<PID>/）：
-#      - 自动产出无 ANSI 噪音的 events.log 与结构化 summary.env（重启不丢），
-#        无需依赖外部 script 录屏，天然杜绝秘密落盘与 RC=0 语义歧义。
+#      - 自动产出脚本事件日志 events.log、结构化终态 summary.env 与失败诊断 failure-diag.txt；
+#      - 若需完整 apt/命令原始终端输出，可继续配合外部终端记录使用。
 #   3. 完整保留 v3.1.4 / v3.2.0 全部安全机制：
 #      - Phase 2 前 fail-closed preflight（强校验预置 /etc/restic/pass、磁盘、真实 GET 源探测）；
 #      - Phase 4.1 Unbound R-1/R-3/R-4 全事务回滚；
@@ -26,7 +26,7 @@ export SYSTEMD_PAGER=""
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
-SCRIPT_VERSION="v3.3.0"
+SCRIPT_VERSION="v3.3.1"
 STARTED_UTC="$(date -u +%FT%TZ)"
 PHASES=(phase2_nftables phase3_kspp_zram phase4_dns_chrony phase5_docker phase6_alerts_restic)
 
@@ -120,13 +120,19 @@ init_run_logging() {
     local ts
     ts="$(date -u +%Y%m%dT%H%M%SZ)"
     RUN_DIR="${RUN_LOG_BASE}/02-${ts}-pid$$"
-    install -d -m 0700 "$RUN_LOG_BASE" "$RUN_DIR" 2>/dev/null || true
-    if [[ -d "$RUN_DIR" && -w "$RUN_DIR" ]]; then
-      EVENTS_LOG="${RUN_DIR}/events.log"
-      SUMMARY_FILE="${RUN_DIR}/summary.env"
-      (umask 077; : > "$EVENTS_LOG") 2>/dev/null || true
+    if ! install -d -m 0700 "$RUN_LOG_BASE" "$RUN_DIR" 2>/dev/null || [[ ! -w "$RUN_DIR" ]]; then
+      printf "\033[1;33m[WARN]\033[0m 无法创建持久化日志目录 %s，尝试降级至 /run...\n" "$RUN_DIR" >&2
+      RUN_DIR="/run/vps-hardening-02-${ts}-pid$$"
+      if ! install -d -m 0700 "$RUN_DIR" 2>/dev/null || [[ ! -w "$RUN_DIR" ]]; then
+        printf "\033[0;31m[ERROR]\033[0m 无法创建任何可写运行日志目录，fail-closed 中止。\n" >&2
+        exit 1
+      fi
+    else
       ln -sfn "$RUN_DIR" "${RUN_LOG_BASE}/latest-02" 2>/dev/null || true
     fi
+    EVENTS_LOG="${RUN_DIR}/events.log"
+    SUMMARY_FILE="${RUN_DIR}/summary.env"
+    (umask 077; : > "$EVENTS_LOG")
   fi
 }
 
@@ -236,7 +242,36 @@ write_summary_env() {
       printf 'TIMER_restic_check=%q\n' "$(svc_state restic-check.timer)"
       printf 'NFT_HOST_FW_ACTIVE=%q\n' "$nft_ok"
       printf 'RESOLV_HEAD=%q\n' "${resolv_head:-unreadable}"
+      printf 'FAILURE_DIAG_FILE=%q\n' "${FAILURE_DIAG_FILE:-NONE}"
     } > "$SUMMARY_FILE"
+  ) 2>/dev/null || true
+}
+
+write_failure_diag() {
+  local rc="$1"
+  [[ -n "${RUN_DIR:-}" && -d "${RUN_DIR:-}" ]] || return 0
+  FAILURE_DIAG_FILE="${RUN_DIR}/failure-diag.txt"
+  local restic_rc="SKIPPED"
+  if [[ -f /etc/restic/env && -f /etc/restic/rclone.conf && -f /etc/restic/pass ]] && command -v restic >/dev/null 2>&1; then
+    if safe_timeout 10 bash -c 'set -a && source /etc/restic/env && restic cat config' >/dev/null 2>&1; then
+      restic_rc="0"
+    else
+      restic_rc="$?"
+    fi
+  fi
+  (
+    umask 077
+    {
+      echo "UTC=$(date -u +%FT%TZ)"
+      echo "EXIT_CODE=${rc}"
+      echo "OUTCOME=${RUN_OUTCOME}"
+      echo "FAILED_PHASE=${FAILED_PHASE}"
+      echo "RESTIC_CAT_CONFIG_RC=${restic_rc}"
+      echo "--- EVENTS_TAIL (last 30 lines) ---"
+      tail -n 30 "${EVENTS_LOG}" 2>/dev/null || echo "(no events.log)"
+      echo "--- NFT_HOST_FW_HEAD ---"
+      nft list table inet host_fw 2>/dev/null | sed -n '1,30p' || echo "(no host_fw)"
+    } > "$FAILURE_DIAG_FILE"
   ) 2>/dev/null || true
 }
 
@@ -290,6 +325,10 @@ cleanup_on_exit() {
     elif [[ "$RUN_OUTCOME" != "COMPLETED" && "$RUN_OUTCOME" != "CANCELLED" ]]; then
       RUN_OUTCOME="COMPLETED"
     fi
+    FAILURE_DIAG_FILE="NONE"
+    if [[ "$rc" -ne 0 && -n "${RUN_DIR:-}" ]]; then
+      write_failure_diag "$rc"
+    fi
     write_summary_env "$rc"
     echo "02_OUTCOME=${RUN_OUTCOME} 02_RC=${rc}"
     [[ -n "${RUN_DIR:-}" ]] && echo "02_LOG_DIR=${RUN_DIR}"
@@ -319,16 +358,20 @@ pause_confirm() {
       return 2
     fi
   fi
-  [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]
+  if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+    return 0
+  fi
+  return 1
 }
 
 confirm_guard() {
   local prompt="$1"
   local rc=0
-  set +e
-  pause_confirm "$prompt"
-  rc=$?
-  set -e
+  if pause_confirm "$prompt"; then
+    rc=0
+  else
+    rc=$?
+  fi
   if [[ "$rc" -eq 2 ]]; then
     RUN_OUTCOME="FAILED"
     exit 2
@@ -359,15 +402,15 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-init_run_logging
-install -d -m 0700 "$STATE_BASE" "$DONE_DIR"
-
-# [A6] 单实例并发锁，防止粘贴失误或重复并发启动
+# [A6 + N1] 先拿单实例并发锁，再初始化运行日志目录，避免被拒绝实例抢占 latest-02
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
   err "检测到另一个 02_vps_harden_stack.sh 实例正在运行（锁文件: ${LOCK_FILE}），已拒绝重复启动。"
   exit 1
 fi
+
+init_run_logging
+install -d -m 0700 "$STATE_BASE" "$DONE_DIR"
 
 should_run_phase() {
   local p="$1"
@@ -436,7 +479,32 @@ preflight() {
     fi
   fi
 
-  # 2. 磁盘空间检查（根分区至少 1536 MiB 可用，fail-closed）
+  # 1c. 若 /etc/restic/rclone.conf 已预置，校验非符号链接、非空、root:root 且无 group/other 权限
+  if [[ -e /etc/restic/rclone.conf || -L /etc/restic/rclone.conf ]]; then
+    if [[ ! -f /etc/restic/rclone.conf || -L /etc/restic/rclone.conf ]]; then
+      err "[Preflight] /etc/restic/rclone.conf 不是普通文件或为符号链接。"
+      failed=1
+    else
+      local rc_stat rc_mode rc_owner rc_size
+      rc_stat="$(stat -c '%a %u:%g %s' /etc/restic/rclone.conf 2>/dev/null || echo '777 1:1 0')"
+      read -r rc_mode rc_owner rc_size <<< "$rc_stat"
+      if [[ "$rc_owner" != "0:0" || ! "$rc_mode" =~ ^[0-7]+$ ]] || (( (8#${rc_mode} & 8#077) != 0 )) || [[ ! "$rc_size" =~ ^[0-9]+$ || "$rc_size" -le 0 ]]; then
+        err "[Preflight] /etc/restic/rclone.conf 权限或内容不合格（当前: mode=${rc_mode} owner=${rc_owner} size=${rc_size}；要求: 0600 0:0 非空）。"
+        failed=1
+      else
+        ok "[Preflight] /etc/restic/rclone.conf 预置校验通过（mode=${rc_mode} root:root）"
+      fi
+    fi
+  else
+    info "[Preflight] 尚未预置 /etc/restic/rclone.conf（Phase 6.3 将跳过 restic init，稍后可手动初始化）。"
+  fi
+
+  # 1d. 代理环境状态提示（仅输出是否设置，严禁打印代理 URL 防止凭据泄露）
+  if [[ -n "${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}" ]]; then
+    info "[Preflight] 检测到已配置 HTTP(S) 代理环境变量（已隐藏 URL 内容）。"
+  fi
+
+  # 2. 磁盘空间检查（根分区 ≥ 1536 MiB，/var 分区 ≥ 1024 MiB，均 fail-closed）
   local avail_mb=""
   avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2 {print $4}' || true)"
   if [[ ! "$avail_mb" =~ ^[0-9]+$ ]]; then
@@ -447,6 +515,18 @@ preflight() {
     failed=1
   else
     ok "[Preflight] 根分区可用空间充足（${avail_mb} MiB）"
+  fi
+
+  local var_avail_mb=""
+  var_avail_mb="$(df -Pm /var 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  if [[ ! "$var_avail_mb" =~ ^[0-9]+$ ]]; then
+    err "[Preflight] 无法读取 /var 分区可用空间（df 返回: '${var_avail_mb:-empty}'），fail-closed 中止。"
+    failed=1
+  elif (( var_avail_mb < 1024 )); then
+    err "[Preflight] /var 分区可用空间不足（当前 ${var_avail_mb} MiB，至少需要 1024 MiB）。"
+    failed=1
+  else
+    ok "[Preflight] /var 分区可用空间充足（${var_avail_mb} MiB）"
   fi
 
   # 3. 关键 HTTPS 源真实 GET 连通性预检（在进入 Gate 3 前提前暴露代理/网络故障）
@@ -593,17 +673,46 @@ nft -c -f /etc/nftables.rollback.conf && \
   systemd-run --unit=nft-rollback --on-active=5min /usr/sbin/nft -f /etc/nftables.rollback.conf && \
   nft -f /etc/nftables.conf
 
+GATE3_T0_EPOCH="$(date -u +%s)"
 GATE3_T0_UTC="$(date -u +%FT%TZ)"
-warn "【验收闸门 3】nftables 已于 ${GATE3_T0_UTC} 加载（5 分钟自动回滚定时器运行中，确认窗口 240s）。"
+GATE3_DEADLINE=$(( GATE3_T0_EPOCH + 240 ))
+warn "【验收闸门 3】nftables 已于 ${GATE3_T0_UTC} (T0_EPOCH=${GATE3_T0_EPOCH}) 加载（5 分钟自动回滚定时器运行中，确认窗口 240s）。"
 warn "注意：脚本本身不会自动测试 SSH 连通性，请立即在本地另开新终端实测 SSH 登录后再返回输入 y！"
-if pause_confirm "新终端 SSH 登录连通正常？选 Y 将拆除回滚定时器并固化规则" 240; then
+GATE3_CONFIRMED=0
+while true; do
+  NOW_EPOCH="$(date -u +%s)"
+  REM_SEC=$(( GATE3_DEADLINE - NOW_EPOCH ))
+  if (( REM_SEC <= 0 )); then
+    echo ""
+    warn "等待 Gate 3 确认超时（240s），默认视为取消。"
+    break
+  fi
+  STEP_WAIT=$(( REM_SEC < 15 ? REM_SEC : 15 ))
+  ans=""
+  if read -r -t "$STEP_WAIT" -p "[UTC $(date -u +%H:%M:%S) | 剩余 ${REM_SEC}s] 新终端 SSH 连通正常？[y/N]: " ans; then
+    if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+      GATE3_CONFIRMED=1
+    fi
+    break
+  else
+    rc_read=$?
+    if (( rc_read <= 128 )); then
+      echo "" >&2
+      err "Gate 3 确认读取遇到 EOF，默认视为取消。"
+      break
+    fi
+    echo ""
+  fi
+done
+if [[ "$GATE3_CONFIRMED" -eq 1 ]]; then
   systemctl stop nft-rollback.timer 2>/dev/null || true
   systemctl enable --now nftables
   cp -a /etc/nftables.conf /etc/nftables.rollback.conf
   ok "nftables 已固化自启并刷新回滚锚点"
 else
   cp -a /etc/nftables.rollback.conf /etc/nftables.conf 2>/dev/null || true
-  err "未确认连通或等待超时，已将磁盘 /etc/nftables.conf 同步为最小回滚锚点并保留 5 分钟自动回滚定时器。"
+  rm -f "${DONE_DIR}/phase2_nftables" 2>/dev/null || true
+  err "未确认连通或等待超时，已将磁盘 /etc/nftables.conf 同步为最小回滚锚点并保留 5 分钟自动回滚定时器（下次普通运行将重新执行 phase2_nftables）。"
   exit 1
 fi
 
@@ -1349,6 +1458,7 @@ run_phase() {
     return 0
   fi
   CURRENT_PHASE="$p"
+  rm -f "${DONE_DIR}/${p}" 2>/dev/null || true
   info ">>> 开始执行阶段: ${p}"
   "$p"
   (umask 077; date -u +%FT%TZ > "${DONE_DIR}/${p}")

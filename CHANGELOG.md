@@ -1,5 +1,21 @@
 # Changelog — Debian 13 (Trixie) VPS 安全加固脚本套件
 
+## v3.3.1 (2026-12-14) — Vendor 1 核验整改补丁版（N1–N5 / A9 / A10 / A11）
+
+`03_vps_verify.sh`、`04_nas_backup_ops.sh` 与 `AGENT_RUNBOOK.md` 保持与 v3.3.0 逐字节一致（`03`/`04` 亦与 v3.1.4/v3.2.0 逐字节一致）；仅覆盖 Vendor 1 脚本侧整改项（C1/C2/D1、A5 证据侧与 A12-helper 属 Vendor 2 权责，本版不声称关闭）：
+
+### `02_vps_harden_stack.sh`
+- **[N2 修复 / P1] `--force-phase` 失败不再残留旧哨兵**：`run_phase()` 执行前先清除该阶段旧哨兵，成功后才重落盘；Gate 3 取消/超时同步清除 `phase2_nftables` 哨兵，确保下次普通运行必然重跑该失败阶段而非 `CANCELLED`。
+- **[N1 修复 / P1] 先获取 `flock` 再初始化日志目录**：被拒绝的并发实例不再创建目录或抢占 `latest-02` 软链。
+- **[N3 修复 / P2] 消除取消时的假 `[ERROR]`**：`pause_confirm()` 改为显式 `if/return`、`confirm_guard()` 用 `if` 捕获返回码，回答 `n` 时零 `[ERROR]` 噪音。
+- **[N4 + A9 修复 / P1/P2] 明确事件日志定位并补强持久化失败诊断**：说明 `events.log` 为脚本事件流（完整终端输出仍可配合外部录屏）；非零退出时自动在运行目录生成 `failure-diag.txt`（含 `events.log` 尾部 30 行、`RESTIC_CAT_CONFIG_RC`、`nft list table inet host_fw` 摘要），并在 `summary.env` 记录 `FAILURE_DIAG_FILE`。
+- **[N5 修复 / P2] 运行目录创建失败不再静默**：`/var/log/vps-hardening` 不可写时输出告警并降级至 `/run/vps-hardening-02-*`，若均不可写则 fail-closed 退出。
+- **[A10 补强 / P1] `preflight()` 扩展前置校验**：新增 `/var` 分区可用空间 fail-closed 检查（≥ 1024 MiB）、已预置 `/etc/restic/rclone.conf` 的权限/非空/非符号链接校验，以及脱敏代理环境提示。
+- **[A11 补强 / P2] Gate 3 实时倒计时**：输出 `T0_EPOCH` / `T0_UTC`，每 15 秒刷新当前 UTC 与剩余秒数，保持 240s 总窗口。
+
+### `01_vps_bootstrap_ssh.sh`
+- **[N3 / N5 修复]** 同步消除 `confirm_guard()` 取消时的假 `[ERROR]`，并消除 `init_run_logging()` 目录创建失败时的静默吞错。
+
 ## v3.3.0 (2026-12-14) — 轻量架构重构版（逐 Phase 哨兵续跑 + 内置持久化脱敏日志）
 
 `03_vps_verify.sh` 与 `04_nas_backup_ops.sh` 保持与 v3.1.4 / v3.2.0 逐字节一致；将 `01` 与 `02` 升级为更简洁的模块化与可观测架构，同时清零 v3.2.0 独立核验报告中的全部脚本侧缺陷（R1–R8 / A3 / A5 / A9 / A10 / A11 / B1）：
