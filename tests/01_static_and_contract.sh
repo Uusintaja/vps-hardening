@@ -54,10 +54,10 @@ while IFS= read -r p; do
   fi
 done < <(find "${ROOT_DIR}/plugins" -maxdepth 1 -type f -name '*.sh' | LC_ALL=C sort)
 
-if (( PLUGIN_COUNT == 13 )); then
-  pass "expected 13 plugins discovered"
+if (( PLUGIN_COUNT == 12 )); then
+  pass "expected 12 plugins discovered"
 else
-  fail "expected 13 plugins, found ${PLUGIN_COUNT}"
+  fail "expected 12 plugins, found ${PLUGIN_COUNT}"
 fi
 
 if "${ROOT_DIR}/harden.sh" list >/dev/null; then
@@ -88,6 +88,20 @@ if find "${ROOT_DIR}/commands" -maxdepth 1 -type f -name '[0-9][0-9]_*.sh' | gre
 fi
 if (( CMD_OK == 1 )); then
   pass "all 6 unordered command modules verified in commands/"
+fi
+
+# 4. Verify cross-command sourcing & decoupled backup hygiene (v4.3.1 P1-1)
+if grep -q 'source "${COMMAND_DIR}/verify.sh"' "${ROOT_DIR}/commands/bundle.sh"; then
+  pass "commands/bundle.sh explicitly sources commands/verify.sh before cmd_verify"
+else
+  fail "commands/bundle.sh missing source of commands/verify.sh"
+fi
+
+if [[ ! -e "${ROOT_DIR}/plugins/40_restic_backup.sh" && ! -e "${ROOT_DIR}/04_nas_backup_ops.sh" ]] \
+   && ! grep -q 'probe_restic_repo' "${ROOT_DIR}/lib/common.sh"; then
+  pass "backup decoupling hygiene verified (40_restic_backup, 04_nas_backup_ops, probe_restic_repo removed)"
+else
+  fail "stale restic backup artifacts still present"
 fi
 
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

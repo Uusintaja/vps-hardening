@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/apply.sh (v4.3.0) - Batch-ordered plugin execution engine with flock, state, and signal traps
+# commands/apply.sh (v4.3.1) - Batch-ordered plugin execution engine with flock, state, and signal traps
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 
@@ -13,6 +13,7 @@ REQUIRED_FAIL=0
 OPTIONAL_PASS=0
 OPTIONAL_FAIL=0
 SKIPPED_COUNT=0
+TOTAL_PLUGINS=0
 TOTAL_PLANNED=0
 OPTIONAL_FAILED_PLUGINS=""
 
@@ -32,7 +33,12 @@ write_apply_summary() {
       local processed=$(( REQUIRED_PASS + REQUIRED_FAIL + OPTIONAL_PASS + OPTIONAL_FAIL + SKIPPED_COUNT ))
       local not_run=$(( TOTAL_PLANNED - processed ))
       (( not_run < 0 )) && not_run=0
+      local filtered_out=$(( TOTAL_PLUGINS - TOTAL_PLANNED ))
+      (( filtered_out < 0 )) && filtered_out=0
       printf 'SUMMARY_SCOPE=RUN_ONLY\n'
+      printf 'TOTAL_PLUGINS=%s\n' "$TOTAL_PLUGINS"
+      printf 'PLANNED_COUNT=%s\n' "$TOTAL_PLANNED"
+      printf 'FILTERED_OUT_COUNT=%s\n' "$filtered_out"
       printf 'FAILED_PLUGIN=%s\n' "$FAILED_PLUGIN"
       printf 'OPTIONAL_FAILED_PLUGINS=%s\n' "$opt_failed_str"
       printf 'REQUIRED_PASS=%s\n' "$REQUIRED_PASS"
@@ -154,9 +160,11 @@ cmd_apply() {
   install -d -m 0700 "${RUN_DIR}/plugins"
   [[ -d "$STATE_DIR" ]] || install -d -m 0700 "$STATE_DIR"
 
+  TOTAL_PLUGINS=0
   TOTAL_PLANNED=0
   while IFS=$'\t' read -r _b _f _fp _pid _c _d; do
     [[ -z "$_pid" ]] && continue
+    TOTAL_PLUGINS=$((TOTAL_PLUGINS + 1))
     [[ -n "$filter_batch" && "$_b" != "$filter_batch" ]] && continue
     [[ -n "$only_id" && "$_pid" != "$only_id" ]] && continue
     TOTAL_PLANNED=$((TOTAL_PLANNED + 1))

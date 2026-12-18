@@ -149,6 +149,10 @@ cmd_apply() {
     fi
   done
 
+  local upstreams_csv=""
+  upstreams_csv="$(IFS=','; printf '%s' "${dot_upstreams[*]}")"
+  info "Configuring Unbound DoT upstreams=${upstreams_csv} (do-not-query-localhost=${dnq_localhost})"
+
   trap cleanup_dns EXIT
 
   systemctl is-active --quiet systemd-resolved 2>/dev/null && RESOLVED_WAS_ACTIVE=1
@@ -327,9 +331,17 @@ cmd_verify() {
   local summary="unbound_dot=${status}"
   (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
 
+  local fwd_addrs="" dnq_cfg=""
+  if [[ -f /etc/unbound/unbound.conf.d/00-hardening.conf ]]; then
+    fwd_addrs="$(awk '/^[[:space:]]*forward-addr:[[:space:]]*/{print $2}' /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null | paste -sd ',' - || true)"
+    dnq_cfg="$(awk '/^[[:space:]]*do-not-query-localhost:[[:space:]]*/{print $2; exit}' /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null || true)"
+  fi
+
   write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
   {
     printf 'UNBOUND_SERVICE=%s\n' "$(svc_state unbound.service)"
+    printf 'UNBOUND_FORWARD_ADDRS=%s\n' "${fwd_addrs:-unknown}"
+    printf 'UNBOUND_DO_NOT_QUERY_LOCALHOST=%s\n' "${dnq_cfg:-unknown}"
     printf 'RESOLV_ATTRS=%s\n' "${resolv_attrs:-unknown}"
     cat /etc/resolv.conf 2>/dev/null || true
     printf 'DIG_AD=%s\n' "$dig_ad"

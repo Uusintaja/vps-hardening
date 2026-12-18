@@ -3,7 +3,7 @@
 # tests/03_verify_subsystem.sh
 # Tests write_detail_header helper, independent verify subsystem (default vs
 # --strict NOT_APPLIED and --strict required DEGRADED), dual human/agent 3-tier
-# evidence bundle, system_posture, real 13-plugin counts/statuses, and injected
+# evidence bundle, system_posture, real 12-plugin counts/statuses, and injected
 # required FAIL detection
 # ==============================================================================
 set -Eeuo pipefail
@@ -64,7 +64,7 @@ set -Eeuo pipefail
 source "${ROOT_DIR}/lib/common.sh"
 case "\${1:-}" in
   meta) printf 'PLUGIN_ID=40_opt_deg\nPLUGIN_BATCH=40\nPLUGIN_CRITICALITY=optional\nPLUGIN_DESCRIPTION=Opt degraded\n' ;;
-  verify) write_detail_header "\$2" "40_opt_deg" "DEGRADED" "rclone pending"; exit 2 ;;
+  verify) write_detail_header "\$2" "40_opt_deg" "DEGRADED" "webhook pending"; exit 2 ;;
 esac
 EOF
 chmod 0755 "${PDIR}"/*.sh
@@ -134,7 +134,7 @@ else
   fail "verify --strict required DEGRADED failed: rc=$rc_deg_strict out=$(cat "${TMP}/v_deg_strict.out")"
 fi
 
-# 5. Real 13-plugin read-only verify: detail headers + exact summary counts
+# 5. Real 12-plugin read-only verify: detail headers + exact summary counts
 set +e
 SKIP_NET_PREFLIGHT=1 HARDEN_LOG_BASE="${TMP}/real_logs" \
   "${ROOT_DIR}/harden.sh" verify >"${TMP}/v_real.out" 2>"${TMP}/v_real.err"
@@ -159,9 +159,9 @@ if [[ -f "${REAL_VDIR}/summary.env" && -f "${REAL_VDIR}/checks.tsv" ]] \
    && ! grep -qi 'invalid option' "${TMP}/v_real.out" "${TMP}/v_real.err" \
    && grep -qx -- '--- LISTENING_SOCKETS ---' "${REAL_VDIR}/details/system_posture.txt" \
    && [[ $bad_details -eq 0 && "$base_req_deg" -eq 0 ]]; then
-  pass "real 13-plugin verify wrote valid evidence headers and REQUIRED_DEGRADED=0 (rc=${rc_real})"
+  pass "real 12-plugin verify wrote valid evidence headers and REQUIRED_DEGRADED=0 (rc=${rc_real})"
 else
-  fail "real 13-plugin verify defect: rc=${rc_real} bad_details=${bad_details} req_deg=${base_req_deg} err=$(cat "${TMP}/v_real.err")"
+  fail "real 12-plugin verify defect: rc=${rc_real} bad_details=${bad_details} req_deg=${base_req_deg} err=$(cat "${TMP}/v_real.err")"
 fi
 
 # 6. Controlled real-plugin copy-tree: inject deliberate required FAIL and assert exact count delta

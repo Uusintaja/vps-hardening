@@ -42,6 +42,18 @@ else
   fail "sanitize_stream leaked secret or broke output: ${CLEAN_OUT}"
 fi
 
+# 1b. P2-1: sanitize_stream normalizes UTF-8 arrow (U+2192) -> '->', strips CR, and yields pure ASCII
+RAW_UTF8="$(printf 'Created symlink /etc/a \xe2\x86\x92 /lib/b\r\n\033[0;36mssh-audit v3.3.0\033[0m\r\n')"
+CLEAN_UTF8="$(printf '%s' "$RAW_UTF8" | sanitize_stream)"
+if grep -q 'Created symlink /etc/a -> /lib/b' <<< "$CLEAN_UTF8" \
+   && grep -qx 'ssh-audit v3.3.0' <<< "$CLEAN_UTF8" \
+   && ! LC_ALL=C grep -q $'\r' <<< "$CLEAN_UTF8" \
+   && ! LC_ALL=C grep -q '[^[:print:][:space:]]' <<< "$CLEAN_UTF8"; then
+  pass "P2-1 sanitize_stream normalizes UTF-8 arrow, strips CR/ANSI, outputs pure ASCII"
+else
+  fail "P2-1 sanitize_stream failed pure-ASCII normalization: ${CLEAN_UTF8}"
+fi
+
 # 2. A1 PTY regression: safe_timeout followed by interactive tty_confirm under script(1)
 if command -v script >/dev/null 2>&1; then
   cat > "${TMP}/pty_test.sh" << EOF

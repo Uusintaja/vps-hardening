@@ -32,9 +32,14 @@ EOF
 cleanup_webhook() {
   local rc=$?
   set +e
-  if [[ "${PENDING_COMMIT:-0}" -eq 1 && -f "${BAK_ENV:-}" ]]; then
-    warn "Restoring previous /etc/alert-webhook.env after self-test/interrupt failure..."
-    (umask 077; cp -a "$BAK_ENV" /etc/alert-webhook.env) 2>/dev/null || true
+  if [[ "${PENDING_COMMIT:-0}" -eq 1 ]]; then
+    if [[ -f "${BAK_ENV:-}" ]]; then
+      warn "Restoring previous /etc/alert-webhook.env after self-test/interrupt failure..."
+      (umask 077; cp -a "$BAK_ENV" /etc/alert-webhook.env) 2>/dev/null || true
+    else
+      warn "Removing unconfirmed /etc/alert-webhook.env after self-test/interrupt failure..."
+      rm -f /etc/alert-webhook.env 2>/dev/null || true
+    fi
   fi
   rm -f "${TMP_ENV:-}" "${BAK_ENV:-}" 2>/dev/null || true
   return "$rc"
@@ -109,30 +114,34 @@ case "$MODE" in
   ntfy)
     printf 'url = "%s"\n' "$ESC_URL" | \
       /usr/bin/curl -fsSg --max-time 15 --config - -X POST \
+        -o /dev/null -w '%{http_code}\n' \
         -H "Content-Type: text/plain; charset=utf-8" \
         -H "Title: ${TITLE}" \
-        --data-raw "$MSG" >/dev/null
+        --data-raw "$MSG"
     ;;
   telegram)
     PAYLOAD="$(/usr/bin/jq -nc --arg cid "${TELEGRAM_CHAT_ID:?TELEGRAM_CHAT_ID missing}" --arg txt "[${TITLE}] ${MSG}" '{chat_id: $cid, text: $txt}')"
     printf 'url = "%s"\n' "$ESC_URL" | \
       /usr/bin/curl -fsSg --max-time 15 --config - -X POST \
+        -o /dev/null -w '%{http_code}\n' \
         -H "Content-Type: application/json" \
-        --data-raw "$PAYLOAD" >/dev/null
+        --data-raw "$PAYLOAD"
     ;;
   gotify)
     PAYLOAD="$(/usr/bin/jq -nc --arg t "$TITLE" --arg m "$MSG" '{title: $t, message: $m, priority: 8}')"
     printf 'url = "%s"\n' "$ESC_URL" | \
       /usr/bin/curl -fsSg --max-time 15 --config - -X POST \
+        -o /dev/null -w '%{http_code}\n' \
         -H "Content-Type: application/json" \
-        --data-raw "$PAYLOAD" >/dev/null
+        --data-raw "$PAYLOAD"
     ;;
   bark)
     PAYLOAD="$(/usr/bin/jq -nc --arg t "$TITLE" --arg b "$MSG" '{title: $t, body: $b}')"
     printf 'url = "%s"\n' "$ESC_URL" | \
       /usr/bin/curl -fsSg --max-time 15 --config - -X POST \
+        -o /dev/null -w '%{http_code}\n' \
         -H "Content-Type: application/json" \
-        --data-raw "$PAYLOAD" >/dev/null
+        --data-raw "$PAYLOAD"
     ;;
   *)
     echo "ERROR: Unsupported WEBHOOK_MODE=${MODE}" >&2
@@ -143,9 +152,26 @@ EOF
   chmod 0700 /usr/local/sbin/vps-notify.sh
 
   info "Sending self-test webhook notification..."
-  if ! /usr/local/sbin/vps-notify.sh "VPS Self-Test on $(hostname)" "Alert pipeline verified at $(date -u +%FT%TZ)"; then
-    err "Webhook self-test delivery failed."
+  local self_test_http="" self_test_rc=0
+  set +e
+  self_test_http="$(/usr/local/sbin/vps-notify.sh "VPS Self-Test on $(hostname)" "Alert pipeline verified at $(date -u +%FT%TZ)")"
+  self_test_rc=$?
+  set -e
+  self_test_http="${self_test_http//[^0-9]/}"
+  if (( self_test_rc != 0 )); then
+    err "Webhook self-test delivery failed (rc=${self_test_rc}, http_status=${self_test_http:-000})."
     exit 1
+  fi
+  ok "Webhook self-test endpoint accepted request (HTTP ${self_test_http:-2xx})"
+
+  if [[ "${HARDEN_WEBHOOK_ASSUME_RECEIVED:-0}" == "1" ]]; then
+    warn "HARDEN_WEBHOOK_ASSUME_RECEIVED=1 set; skipping interactive alert receipt confirmation."
+  else
+    if ! tty_confirm "Did you actually receive the self-test alert on your device?"; then
+      err "Self-test alert receipt not confirmed by operator; aborting and rolling back webhook config."
+      exit 1
+    fi
+    ok "Operator confirmed self-test alert receipt on target device"
   fi
   PENDING_COMMIT=0
 
@@ -236,8 +262,13 @@ cmd_verify() {
   local summary="alert_webhook=${status}"
   (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
 
+  local wh_mode="unknown"
+  if [[ -f /etc/alert-webhook.env ]]; then
+    wh_mode="$(bash -c 'source /etc/alert-webhook.env 2>/dev/null || true; printf "%s" "${WEBHOOK_MODE:-unknown}"' 2>/dev/null || echo unknown)"
+  fi
   write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
   {
+    printf 'WEBHOOK_MODE=%s\n' "$wh_mode"
     ls -la /etc/alert-webhook.env /usr/local/sbin/vps-notify.sh /usr/local/sbin/ssh-login-notify.sh /usr/local/sbin/harden-boot-notify.sh 2>&1 || true
     printf 'BOOT_NOTIFY_ENABLED=%s\n' "$(systemctl is-enabled harden-boot-notify.service 2>/dev/null || echo unknown)"
   } >> "$detail_file"

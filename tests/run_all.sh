@@ -23,7 +23,6 @@ for t in \
   "${TESTS_DIR}/02_orchestrator_and_locking.sh" \
   "${TESTS_DIR}/03_verify_subsystem.sh" \
   "${TESTS_DIR}/04_sanitization_and_pty.sh" \
-  "${TESTS_DIR}/05_restic_preflight_a10.sh" \
   "${TESTS_DIR}/06_v410_regressions.sh"; do
   name="$(basename "$t")"
   printf '\n>>> Running %s\n' "$name"

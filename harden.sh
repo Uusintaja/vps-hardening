@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# harden.sh (v4.3.0) - Thin Orchestrator for Plugin-Based VPS Hardening System
+# harden.sh (v4.3.1) - Thin Orchestrator for Plugin-Based VPS Hardening System
 # Pure ASCII English CLI | Subprocess Plugin Isolation | Verify & Agent Bundle
 # ==============================================================================
 set -Eeuo pipefail
@@ -34,7 +34,7 @@ Commands:
 
 Options for 'apply':
   --batch <NN>      Run only plugins in numeric batch NN (e.g. 00, 10, 20, 30, 40)
-  --only <id>       Run only a single plugin by PLUGIN_ID (e.g. 40_restic_backup)
+  --only <id>       Run only a single plugin by PLUGIN_ID (e.g. 40_alert_webhook)
   --force           Re-run plugins even if state is already DONE (clears old state fail-closed first)
   --dry-run         Print execution plan without mutating system state
 
@@ -48,10 +48,9 @@ Options for 'bundle':
   --out <dir>       Output directory for the .tar.xz archive (default: $HARDEN_LOG_BASE)
 
 Network / Tuning Environment Variables:
-  HARDEN_HTTP_PROXY / HARDEN_HTTPS_PROXY / HARDEN_NO_PROXY   Proxy propagated to apt/curl/rclone
+  HARDEN_HTTP_PROXY / HARDEN_HTTPS_PROXY / HARDEN_NO_PROXY   Proxy propagated to apt/curl
   HARDEN_DOT_UPSTREAMS       Comma-separated ip@port#sni list for Unbound DoT (default: Quad9+CF)
-  HARDEN_RESTIC_TIMEOUT      Restic repo probe timeout in seconds (default: 30)
-  HARDEN_RESTIC_INIT=1       Non-interactive approval for initial 'restic init'
+  HARDEN_WEBHOOK_ASSUME_RECEIVED=1  Skip interactive receipt prompt after HTTP 2xx self-test
   HARDEN_SSH_ALLOWLIST       Comma-separated IPs/CIDRs exempt from SSH rate limit
   HARDEN_REBOOT_TIME         Daily off-peak reboot window HH:MM (default: 04:30)
   HARDEN_BUNDLE_OFFLINE=1    Do not pull 'alpine' image during bundle container DNS check

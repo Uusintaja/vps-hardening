@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.3.0)
+# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.3.1)
 # ==============================================================================
 
 # Guard against double-sourcing
 [[ -n "${_VPS_HARDEN_COMMON_LOADED:-}" ]] && return 0
 _VPS_HARDEN_COMMON_LOADED=1
 
-HARDEN_VERSION="v4.3.0"
-RESTIC_PROBE_LAST_ERR=""
+HARDEN_VERSION="v4.3.1"
 
 # Pure ASCII logging helpers
 info() { printf '[INFO] %s\n' "$*"; }
@@ -72,7 +71,10 @@ sanitize_stream() {
     -e 's#([?&](token|key|api_key|apikey|sig|signature|secret|auth|access_token|X-Amz-Signature)=)[^&[:space:]"'"'"']+#\1[REDACTED]#Ig' \
     -e 's#(Authorization[[:space:]]*:[[:space:]]*Bearer)[[:space:]]+[^[:space:]]+#\1 [REDACTED]#Ig' \
     -e 's#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)"[^"]*"#\1"[REDACTED]"#Ig' \
-    -e 's#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)[^[:space:]"'"'"']+#\1[REDACTED]#Ig'
+    -e 's#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)[^[:space:]"'"'"']+#\1[REDACTED]#Ig' \
+    -e $'s/\xe2\x86\x92/->/g' \
+  | LC_ALL=C tr -d '\r' \
+  | LC_ALL=C tr -cd '\11\12\40-\176'
 }
 
 # tty_read: reads a line from /dev/tty when interactive, or stdin when piped/tested.
@@ -186,61 +188,6 @@ svc_state() {
     st="${st%%$'\n'*}"
   fi
   printf '%s' "${st:-unknown}"
-}
-
-# probe_restic_repo: read-only Restic repo reachability probe (A10 + --no-lock + R-01 rc=12).
-# Returns:
-#   0  = reachable & initialized
-#   10 = reachable & uninitialized (ONLY rc=10 + explicit missing-repo message, no net/auth error)
-#   12 = reachable & wrong password / no matching key in repository (R-01)
-#   13 = local/rclone configuration error (e.g. missing remote section in rclone.conf; P2-2)
-#   1  = unreachable / timeout / network / remote auth failure / error
-probe_restic_repo() {
-  local env_file="${1:-/etc/restic/env}"
-  local timeout_sec="${2:-${HARDEN_RESTIC_TIMEOUT:-30}}"
-  local out=""
-  local rc=0
-  RESTIC_PROBE_LAST_ERR=""
-
-  if out="$(safe_timeout "$timeout_sec" bash -c 'set -a && source "$1" && restic --no-cache --no-lock cat config' _ "$env_file" 2>&1 >/dev/null)"; then
-    return 0
-  else
-    rc=$?
-  fi
-
-  RESTIC_PROBE_LAST_ERR="$(printf '%s' "$out" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' | cut -c1-240 | sanitize_stream)"
-
-  # Timeout is ALWAYS a failure
-  if (( rc == 124 )); then
-    return 1
-  fi
-
-  # Explicit wrong password / key mismatch (rc=12) separated from network/timeout errors (R-01)
-  if (( rc == 12 )) || grep -qiE 'wrong password or no key found' <<< "$out"; then
-    return 12
-  fi
-
-  # Local/rclone configuration errors (rc=13) separated from network/timeout errors (P2-2)
-  if grep -qiE "didn't find section|failed to create file system|config file.*not found" <<< "$out"; then
-    return 13
-  fi
-
-  # Non-10 exit codes are failures
-  if (( rc != 10 )); then
-    return 1
-  fi
-
-  # Explicit network/auth/cancel indicators are ALWAYS failures even if rc==10
-  if grep -qiE 'connection refused|dial tcp|401|403|unauthorized|forbidden|context canceled|i/o timeout|timed out|no such host|tls:' <<< "$out"; then
-    return 1
-  fi
-
-  # Only rc=10 with explicit repository-does-not-exist counts as uninitialized
-  if grep -qiE 'repository does not exist|config: no such file or directory' <<< "$out"; then
-    return 10
-  fi
-
-  return 1
 }
 
 # write_detail_header: helper for plugin verify detail files

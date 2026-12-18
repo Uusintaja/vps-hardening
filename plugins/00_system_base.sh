@@ -107,7 +107,7 @@ cmd_apply() {
   apt_retry install -y \
     sudo ca-certificates curl gnupg jq nftables dnsutils \
     unbound dns-root-data chrony systemd-zram-generator unattended-upgrades \
-    apt-listchanges debsums restic rclone e2fsprogs iproute2 logrotate \
+    apt-listchanges debsums e2fsprogs iproute2 logrotate \
     ssh-audit xz-utils
 
   if [[ -f /var/run/reboot-required ]]; then
@@ -149,7 +149,7 @@ cmd_verify() {
       notes+=("tz=${tz}")
     fi
     local bin
-    for bin in nft unbound chronyd restic rclone jq xz; do
+    for bin in nft unbound chronyd jq xz; do
       if ! command -v "$bin" >/dev/null 2>&1; then
         status="FAIL"
         notes+=("missing:${bin}")

@@ -81,8 +81,9 @@ cmd_verify() {
   local detail_file="$1"
   local status="PASS"
   local notes=()
-  local auth_out="" tracking_out="" sources_out=""
-  local nts_ok_cnt=0
+  local auth_out="" tracking_out="" sources_out="" sourcestats_out=""
+  local nts_ok_cnt=0 usable_sources=0
+  local root_disp="" skew_ppm="" leap_status=""
 
   if [[ ! -f /etc/chrony/conf.d/00-nts.conf ]]; then
     status="NOT_APPLIED"
@@ -101,23 +102,48 @@ cmd_verify() {
       fi
       tracking_out="$(chronyc tracking 2>/dev/null || true)"
       sources_out="$(chronyc sources 2>/dev/null || true)"
+      sourcestats_out="$(chronyc sourcestats 2>/dev/null || true)"
+      usable_sources="$(awk '/^\^[\*\+]/ && $5 != "0" {c++} END {print c+0}' <<< "$sources_out")"
       if ! grep -q '^\^\*' <<< "$sources_out" || grep -qi 'Not synchronised' <<< "$tracking_out"; then
         if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
         notes+=("not-synchronised")
       fi
+      if (( usable_sources < 2 )); then
+        if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+        notes+=("usable_sources=${usable_sources}<2")
+      fi
+      leap_status="$(awk -F: '/^Leap status/{gsub(/^[[:space:]]+|[[:space:]]+$/,"",$2); print $2; exit}' <<< "$tracking_out")"
+      if [[ -n "$leap_status" && "$leap_status" != "Normal" ]]; then
+        if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+        notes+=("leap=${leap_status}")
+      fi
+      root_disp="$(awk -F: '/^Root dispersion/{gsub(/^[[:space:]]+/,"",$2); split($2,a," "); print a[1]; exit}' <<< "$tracking_out")"
+      if [[ -n "$root_disp" ]] && awk -v v="$root_disp" 'BEGIN{exit !(v+0 > 2.0)}'; then
+        if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+        notes+=("root_disp=${root_disp}s>2s")
+      fi
+      skew_ppm="$(awk -F: '/^Skew/{gsub(/^[[:space:]]+/,"",$2); split($2,a," "); print a[1]; exit}' <<< "$tracking_out")"
+      if [[ -n "$skew_ppm" ]] && awk -v v="$skew_ppm" 'BEGIN{exit !(v+0 > 100.0)}'; then
+        if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+        notes+=("skew=${skew_ppm}ppm>100")
+      fi
     fi
   fi
 
-  local summary="chrony_nts=${status} (nts_peers=${nts_ok_cnt})"
+  local summary="chrony_nts=${status} (nts_peers=${nts_ok_cnt}, usable=${usable_sources})"
   (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
 
   write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
   {
     printf 'CHRONY_SERVICE=%s\n' "$(svc_state chrony.service)"
     printf 'NTS_OK_PEERS=%s\n' "$nts_ok_cnt"
+    printf 'USABLE_SOURCES=%s\n' "$usable_sources"
+    printf 'ROOT_DISPERSION_SEC=%s\n' "${root_disp:-unknown}"
+    printf 'SKEW_PPM=%s\n' "${skew_ppm:-unknown}"
     printf '%s\n' "$auth_out"
     printf '%s\n' "$tracking_out"
     printf '%s\n' "$sources_out"
+    printf '%s\n' "$sourcestats_out"
   } >> "$detail_file"
 
   case "$status" in

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/bundle.sh (v4.3.0) - Agent deep-audit runner and atomic .tar.xz log packager
+# commands/bundle.sh (v4.3.1) - Agent deep-audit runner and atomic .tar.xz log packager
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 
@@ -46,8 +46,20 @@ cmd_bundle() {
   local bundle_exit_rc=0
 
   if [[ "$skip_deep" -eq 0 ]]; then
+    if ! declare -F cmd_verify >/dev/null 2>&1; then
+      if [[ -r "${COMMAND_DIR}/verify.sh" ]]; then
+        # shellcheck disable=SC1091
+        source "${COMMAND_DIR}/verify.sh"
+      else
+        err "Required command module missing: ${COMMAND_DIR}/verify.sh"
+        return 1
+      fi
+    fi
+
     info "Running fresh strict verification before deep audit..."
-    if cmd_verify --strict >/dev/null 2>&1; then
+    local verify_tmp
+    verify_tmp="$(umask 077; mktemp "${TMPDIR:-/tmp}/harden-bundle-verify.XXXXXX.raw")"
+    if cmd_verify --strict > "$verify_tmp" 2>&1; then
       verify_rc=0
     else
       verify_rc=$?
@@ -55,12 +67,14 @@ cmd_bundle() {
 
     init_log_dir "deep-audit" "latest-deep-audit"
     deep_dir="$RUN_DIR"
+    (umask 077; sanitize_stream < "$verify_tmp" > "${deep_dir}/00_verify_strict.txt")
+    rm -f "$verify_tmp"
     info "Running heavy deep-audit checks into ${deep_dir}..."
 
     # 1. ssh-audit localhost (single-pass full capture + rc classification + 1 retry on CONNECTION_ERROR; P1-2)
     if command -v ssh-audit >/dev/null 2>&1; then
       local sa_ver sa_rc=0 sa_raw="${deep_dir}/01_ssh_audit.raw"
-      sa_ver="$(ssh-audit --version 2>&1 | head -n 1 || echo unknown)"
+      sa_ver="$(ssh-audit --version 2>&1 | sanitize_stream | head -n 1 || true)"; sa_ver="${sa_ver:-UNKNOWN}"
       if safe_timeout 25 ssh-audit -n localhost > "$sa_raw" 2>&1; then
         sa_rc=0
       else
@@ -196,10 +210,13 @@ cmd_bundle() {
     # 5. Compute machine-readable DEEP_AUDIT_OVERALL and exit code (P1-1)
     deep_overall="PASS"
     bundle_exit_rc=0
-    if [[ "$verify_rc" -ne 0 ]]        || [[ "$debsums_rc" != "0" && "$debsums_rc" != "skipped" ]]        || [[ "$ssh_audit_status" == "FAIL" ]]        || [[ "$docker_dns_rc" != "0" && "$docker_dns_rc" != "skipped" ]]; then
+    if [[ "$verify_rc" -ne 0 && "$verify_rc" -ne 2 ]] \
+       || [[ "$debsums_rc" != "0" && "$debsums_rc" != "skipped" ]] \
+       || [[ "$ssh_audit_status" == "FAIL" ]] \
+       || [[ "$docker_dns_rc" != "0" && "$docker_dns_rc" != "skipped" ]]; then
       deep_overall="FAIL"
       bundle_exit_rc=1
-    elif [[ "$ssh_audit_status" != "PASS" || "$debsums_rc" == "skipped" || "$docker_dns_rc" == "skipped" ]]; then
+    elif [[ "$verify_rc" -eq 2 || "$ssh_audit_status" != "PASS" || "$debsums_rc" == "skipped" || "$docker_dns_rc" == "skipped" ]]; then
       deep_overall="DEGRADED"
       if [[ "$allow_degraded" -eq 1 ]]; then
         bundle_exit_rc=0

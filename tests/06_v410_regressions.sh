@@ -39,24 +39,39 @@ else
   fail "F-01 nftables flush ruleset comment-stripping check failed"
 fi
 
-# 2. F-02: probe_restic_repo passes --no-cache and --no-lock to restic
-BIN="${TMP}/bin"
-mkdir -p "$BIN"
-ARGS_LOG="${TMP}/restic_args.log"
-cat > "${BIN}/restic" << EOF
+# 2. P2-6: apply --batch 10 records TOTAL_PLUGINS, PLANNED_COUNT, FILTERED_OUT_COUNT, NOT_RUN_COUNT
+PDIR_B="${TMP}/plugins_batch"
+mkdir -p "$PDIR_B"
+cat > "${PDIR_B}/10_b10.sh" << 'EOF'
 #!/usr/bin/env bash
-printf '%s\n' "\$*" > "${ARGS_LOG}"
-exit 0
+case "${1:-}" in
+  meta) printf 'PLUGIN_ID=10_b10\nPLUGIN_BATCH=10\nPLUGIN_CRITICALITY=required\nPLUGIN_DESCRIPTION=b10\n' ;;
+  apply|verify) exit 0 ;;
+esac
 EOF
-chmod 0755 "${BIN}/restic"
-ENV_FILE="${TMP}/restic.env"
-printf 'RESTIC_REPOSITORY=mock\nRESTIC_PASSWORD=mock\n' > "$ENV_FILE"
-if PATH="${BIN}:$PATH" HARDEN_RESTIC_TIMEOUT=25 probe_restic_repo "$ENV_FILE" \
-   && grep -q -- '--no-cache' "$ARGS_LOG" \
-   && grep -q -- '--no-lock' "$ARGS_LOG"; then
-  pass "F-02 probe_restic_repo passes --no-cache and --no-lock"
+cat > "${PDIR_B}/20_b20.sh" << 'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  meta) printf 'PLUGIN_ID=20_b20\nPLUGIN_BATCH=20\nPLUGIN_CRITICALITY=required\nPLUGIN_DESCRIPTION=b20\n' ;;
+  apply|verify) exit 0 ;;
+esac
+EOF
+chmod 0755 "${PDIR_B}"/*.sh
+set +e
+HARDEN_ALLOW_NONROOT=1 HARDEN_PLUGIN_DIR="$PDIR_B" HARDEN_STATE_DIR="${TMP}/st_b" \
+  HARDEN_LOG_BASE="${TMP}/lg_b" HARDEN_LOCK_FILE="${TMP}/lk_b" \
+  "${ROOT_DIR}/harden.sh" apply --batch 10 >"${TMP}/b10.out" 2>&1
+rc_b10=$?
+set -e
+BSUM="${TMP}/lg_b/latest-apply/summary.env"
+if [[ $rc_b10 -eq 0 ]] \
+   && grep -q '^TOTAL_PLUGINS=2$' "$BSUM" \
+   && grep -q '^PLANNED_COUNT=1$' "$BSUM" \
+   && grep -q '^FILTERED_OUT_COUNT=1$' "$BSUM" \
+   && grep -q '^NOT_RUN_COUNT=0$' "$BSUM"; then
+  pass "P2-6 apply --batch 10 records TOTAL_PLUGINS=2, PLANNED_COUNT=1, FILTERED_OUT_COUNT=1, NOT_RUN_COUNT=0"
 else
-  fail "F-02 probe_restic_repo missing --no-cache or --no-lock: $(cat "$ARGS_LOG" 2>/dev/null || true)"
+  fail "P2-6 apply --batch counters failed: rc=${rc_b10} sum=$(cat "$BSUM" 2>/dev/null || true)"
 fi
 
 # 3. F-03 & F-04: EXIT trap functions in 20_unbound_dot and 40_alert_webhook
@@ -298,11 +313,151 @@ if [[ "$rc_b43" -eq 0 && -f "$b43_path" ]] \
    && grep -q '^DEEP_AUDIT_OVERALL=SKIPPED$' "${TMP}/bundle_v43.out" \
    && ! tar -tJf "$b43_path" | grep -q 'legacy\.tar$' \
    && [[ "$san_q" != *"mysecret123"* && "$san_q" != *"deadbeef"* && "$san_q" == *"ok=1"* ]] \
-   && grep -q 'systemctl disable --now unbound' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
-   && grep -q 'missing required' "${ROOT_DIR}/plugins/40_restic_backup.sh"; then
+   && grep -q 'systemctl disable --now unbound' "${ROOT_DIR}/plugins/20_unbound_dot.sh"; then
   pass "v4.3.0 bundle --allow-degraded/*.tar exclusion, R-2 query redaction, P2-1/P2-2 guards verified"
 else
   fail "v4.3.0 bundle/redaction/guard check failed: rc=${rc_b43} san=${san_q}"
+fi
+
+# 15. v4.3.1 P1-2: full non---skip-deep bundle integration (PASS rc=0, DEGRADED rc=2 / --allow-degraded rc=0, FAIL rc=1)
+MBIN="${TMP}/mock_bin"
+mkdir -p "$MBIN"
+cat > "${MBIN}/ssh-audit" << 'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+  printf '\033[0;36mssh-audit v3.3.0\033[0m\r\n'
+  exit 0
+fi
+printf 'mock ssh-audit ok\n'
+exit 0
+EOF
+cat > "${MBIN}/debsums" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "${MBIN}/systemctl" << 'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "is-active" && "${2:-}" == "docker.service" ]]; then
+  printf 'active\n'
+  exit 0
+fi
+exit 0
+EOF
+cat > "${MBIN}/docker" << 'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "image" && "${2:-}" == "inspect" ]]; then
+  exit 0
+fi
+printf 'Name: example.com\nAddress: 93.184.216.34\n'
+exit 0
+EOF
+chmod 0755 "${MBIN}/ssh-audit" "${MBIN}/debsums" "${MBIN}/systemctl" "${MBIN}/docker"
+
+# 15a. PASS scenario
+P_PASS="${TMP}/p_bpass"
+L_PASS="${TMP}/l_bpass"
+mkdir -p "$P_PASS" "$L_PASS"
+cat > "${P_PASS}/10_ok.sh" << EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+source "${ROOT_DIR}/lib/common.sh"
+case "\${1:-}" in
+  meta) printf 'PLUGIN_ID=10_ok\nPLUGIN_BATCH=10\nPLUGIN_CRITICALITY=required\nPLUGIN_DESCRIPTION=ok\n' ;;
+  verify) write_detail_header "\$2" "10_ok" "PASS" "all good"; exit 0 ;;
+esac
+EOF
+chmod 0755 "${P_PASS}/10_ok.sh"
+set +e
+PATH="${MBIN}:$PATH" HARDEN_ALLOW_NONROOT=1 HARDEN_BUNDLE_OFFLINE=1 \
+  HARDEN_PLUGIN_DIR="$P_PASS" HARDEN_LOG_BASE="$L_PASS" HARDEN_STATE_DIR="${TMP}/st_bp" \
+  "${ROOT_DIR}/harden.sh" bundle >"${TMP}/bpass.out" 2>&1
+rc_bpass=$?
+set -e
+bpass_tar="$(awk -F= '$1=="BUNDLE_PATH"{print $2}' "${TMP}/bpass.out" | head -n 1)"
+deep_pass="$(find "$L_PASS" -maxdepth 1 -type d -name 'deep-audit-*' | head -n 1)"
+if [[ "$rc_bpass" -eq 0 && -f "$bpass_tar" && -d "${L_PASS}/latest-verify" ]] \
+   && grep -q '^DEEP_AUDIT_OVERALL=PASS$' "${TMP}/bpass.out" \
+   && grep -q '^VERIFY_STRICT_RC=0$' "${deep_pass}/summary.env" \
+   && [[ -s "${deep_pass}/00_verify_strict.txt" ]] \
+   && grep -qx 'SSH_AUDIT_VERSION=ssh-audit v3.3.0' "${deep_pass}/01_ssh_audit.txt" \
+   && ! grep -qx 'unknown' "${deep_pass}/01_ssh_audit.txt" \
+   && ! LC_ALL=C grep -q '[^[:print:][:space:]]' "${deep_pass}/01_ssh_audit.txt"; then
+  pass "v4.3.1 P1-2/P2-1 full bundle PASS (rc=0, verify-* created, 00_verify_strict.txt, pure-ASCII ssh-audit)"
+else
+  fail "v4.3.1 full bundle PASS failed: rc=${rc_bpass} out=$(cat "${TMP}/bpass.out") sa=$(cat "${deep_pass}/01_ssh_audit.txt" 2>/dev/null || true)"
+fi
+
+# 15b. DEGRADED scenario (rc=2 by default, rc=0 with --allow-degraded)
+P_DEG="${TMP}/p_bdeg"
+L_DEG="${TMP}/l_bdeg"
+mkdir -p "$P_DEG" "$L_DEG"
+cat > "${P_DEG}/10_deg.sh" << EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+source "${ROOT_DIR}/lib/common.sh"
+case "\${1:-}" in
+  meta) printf 'PLUGIN_ID=10_deg\nPLUGIN_BATCH=10\nPLUGIN_CRITICALITY=required\nPLUGIN_DESCRIPTION=deg\n' ;;
+  verify) write_detail_header "\$2" "10_deg" "DEGRADED" "clock skew"; exit 2 ;;
+esac
+EOF
+chmod 0755 "${P_DEG}/10_deg.sh"
+set +e
+PATH="${MBIN}:$PATH" HARDEN_ALLOW_NONROOT=1 HARDEN_BUNDLE_OFFLINE=1 \
+  HARDEN_PLUGIN_DIR="$P_DEG" HARDEN_LOG_BASE="$L_DEG" HARDEN_STATE_DIR="${TMP}/st_bd" \
+  "${ROOT_DIR}/harden.sh" bundle >"${TMP}/bdeg.out" 2>&1
+rc_bdeg=$?
+PATH="${MBIN}:$PATH" HARDEN_ALLOW_NONROOT=1 HARDEN_BUNDLE_OFFLINE=1 \
+  HARDEN_PLUGIN_DIR="$P_DEG" HARDEN_LOG_BASE="${TMP}/l_bdeg2" HARDEN_STATE_DIR="${TMP}/st_bd2" \
+  "${ROOT_DIR}/harden.sh" bundle --allow-degraded >"${TMP}/bdeg_allow.out" 2>&1
+rc_bdeg_allow=$?
+set -e
+if [[ "$rc_bdeg" -eq 2 && "$rc_bdeg_allow" -eq 0 ]] \
+   && grep -q '^DEEP_AUDIT_OVERALL=DEGRADED$' "${TMP}/bdeg.out" \
+   && grep -q '^DEEP_AUDIT_OVERALL=DEGRADED$' "${TMP}/bdeg_allow.out"; then
+  pass "v4.3.1 P1-2 full bundle DEGRADED (rc=2 strict, rc=0 with --allow-degraded)"
+else
+  fail "v4.3.1 full bundle DEGRADED failed: rc=${rc_bdeg} allow_rc=${rc_bdeg_allow}"
+fi
+
+# 15c. FAIL scenario (rc=1 even with --allow-degraded)
+P_FAIL="${TMP}/p_bfail"
+L_FAIL="${TMP}/l_bfail"
+mkdir -p "$P_FAIL" "$L_FAIL"
+cat > "${P_FAIL}/10_fail.sh" << EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+source "${ROOT_DIR}/lib/common.sh"
+case "\${1:-}" in
+  meta) printf 'PLUGIN_ID=10_fail\nPLUGIN_BATCH=10\nPLUGIN_CRITICALITY=required\nPLUGIN_DESCRIPTION=fail\n' ;;
+  verify) write_detail_header "\$2" "10_fail" "FAIL" "broken"; exit 1 ;;
+esac
+EOF
+chmod 0755 "${P_FAIL}/10_fail.sh"
+set +e
+PATH="${MBIN}:$PATH" HARDEN_ALLOW_NONROOT=1 HARDEN_BUNDLE_OFFLINE=1 \
+  HARDEN_PLUGIN_DIR="$P_FAIL" HARDEN_LOG_BASE="$L_FAIL" HARDEN_STATE_DIR="${TMP}/st_bf" \
+  "${ROOT_DIR}/harden.sh" bundle --allow-degraded >"${TMP}/bfail.out" 2>&1
+rc_bfail=$?
+set -e
+if [[ "$rc_bfail" -eq 1 ]] && grep -q '^DEEP_AUDIT_OVERALL=FAIL$' "${TMP}/bfail.out"; then
+  pass "v4.3.1 P1-2 full bundle FAIL returns rc=1 even with --allow-degraded"
+else
+  fail "v4.3.1 full bundle FAIL check failed: rc=${rc_bfail} out=$(cat "${TMP}/bfail.out")"
+fi
+
+# 16. v4.3.1 P2-2, P2-3, P2-5 + operator webhook receipt confirmation guards
+if grep -q 'sourcestats' "${ROOT_DIR}/plugins/20_chrony_nts.sh" \
+   && grep -q 'Root dispersion' "${ROOT_DIR}/plugins/20_chrony_nts.sh" \
+   && grep -q 'usable_sources' "${ROOT_DIR}/plugins/20_chrony_nts.sh" \
+   && grep -q 'UNBOUND_FORWARD_ADDRS=' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
+   && grep -q 'UNBOUND_DO_NOT_QUERY_LOCALHOST=' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
+   && grep -q '%{http_code}' "${ROOT_DIR}/plugins/40_alert_webhook.sh" \
+   && grep -q 'Did you actually receive the self-test alert' "${ROOT_DIR}/plugins/40_alert_webhook.sh" \
+   && grep -q 'HARDEN_WEBHOOK_ASSUME_RECEIVED' "${ROOT_DIR}/plugins/40_alert_webhook.sh" \
+   && grep -q 'rm -f /etc/alert-webhook.env' "${ROOT_DIR}/plugins/40_alert_webhook.sh"; then
+  pass "v4.3.1 P2-2/P2-3/P2-5 chrony quality gate, unbound DoT evidence, webhook HTTP status + y/n receipt check"
+else
+  fail "v4.3.1 P2-2/P2-3/P2-5 plugin guards missing"
 fi
 
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
