@@ -58,6 +58,19 @@ validate_rclone_conf() {
     err "Invalid ${conf_file} metadata (mode=${mode} owner=${owner} size=${size}; require 0600 0:0 non-empty)."
     return 1
   fi
+  local env_file="${2:-/etc/restic/env}"
+  local repo_val="" remote_name="gdrive_bak"
+  if [[ -r "$env_file" ]]; then
+    repo_val="$(awk -F= '$1=="RESTIC_REPOSITORY"{sub(/^RESTIC_REPOSITORY=/,""); gsub(/^"|"$|^'"'"'|'"'"'$/,""); print; exit}' "$env_file" 2>/dev/null || true)"
+    if [[ "$repo_val" == rclone:* ]]; then
+      local after_rclone="${repo_val#rclone:}"
+      remote_name="${after_rclone%%:*}"
+    fi
+  fi
+  if [[ -n "$remote_name" ]] && ! grep -Eq "^\[${remote_name}\][[:space:]]*$" "$conf_file"; then
+    err "Invalid ${conf_file}: missing required [${remote_name}] remote section (expected by RESTIC_REPOSITORY)."
+    return 1
+  fi
   return 0
 }
 
@@ -183,6 +196,10 @@ EOF
       [[ -n "${RESTIC_PROBE_LAST_ERR:-}" ]] && err "Restic detail: ${RESTIC_PROBE_LAST_ERR}"
       err "Either restore the original /etc/restic/pass or point RESTIC_REPOSITORY in /etc/restic/env to a new repository path."
       exit 1
+    elif [[ "$probe_rc" -eq 13 ]]; then
+      err "Local/rclone configuration error during Restic probe (rc=13); verify remote section in /etc/restic/rclone.conf and /etc/restic/env."
+      [[ -n "${RESTIC_PROBE_LAST_ERR:-}" ]] && err "Restic detail: ${RESTIC_PROBE_LAST_ERR}"
+      exit 1
     else
       err "Remote Restic repository probe failed (network/timeout/auth error; timeout=${restic_timeout}s); check HARDEN_HTTPS_PROXY and /etc/restic/rclone.conf."
       [[ -n "${RESTIC_PROBE_LAST_ERR:-}" ]] && err "Restic detail: ${RESTIC_PROBE_LAST_ERR}"
@@ -237,6 +254,9 @@ cmd_verify() {
         12) repo_probe="wrong-password-or-key-mismatch"
             status="FAIL"
             notes+=("repo-wrong-password") ;;
+        13) repo_probe="rclone-config-error"
+            status="FAIL"
+            notes+=("repo-config-error") ;;
         *)  repo_probe="unreachable-or-auth-error"
             status="FAIL"
             notes+=("repo-probe-failed") ;;

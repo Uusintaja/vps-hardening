@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/verify.sh (v4.2.0) - Independent read-only live verification and system posture audit
+# commands/verify.sh (v4.3.0) - Independent read-only live verification and system posture audit
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 
@@ -137,6 +137,22 @@ cmd_verify() {
     if [[ "$strict" -eq 1 && "$crit" == "required" && "$vstatus" == "NOT_APPLIED" ]]; then
       vstatus="FAIL"
       vsummary="${vsummary:-not applied} (strict mode)"
+      if [[ -f "$clean_detail" ]]; then
+        local tmp_detail="${clean_detail}.strict.$$"
+        (
+          umask 077
+          awk '
+            /^STATUS=NOT_APPLIED$/ && !done_status {
+              print "STATUS=FAIL"
+              print "ORIGINAL_STATUS=NOT_APPLIED"
+              print "STRICT_OVERRIDE=1"
+              done_status=1
+              next
+            }
+            { print }
+          ' "$clean_detail" > "$tmp_detail"
+        ) && mv -f "$tmp_detail" "$clean_detail" || rm -f "$tmp_detail"
+      fi
     fi
     vsummary="${vsummary:-rc=${vrc}}"
     vsummary="${vsummary//$'\t'/ }"
@@ -211,6 +227,7 @@ cmd_verify() {
       printf 'UTC=%s\n' "$(date -u +%FT%TZ)"
       printf 'STRICT_MODE=%s\n' "$strict"
       printf 'OVERALL=%s\n' "$overall"
+      printf 'EXIT_CODE=%s\n' "$exit_rc"
       printf 'REQUIRED_PASS=%s\n' "$req_pass"
       printf 'REQUIRED_FAIL=%s\n' "$req_fail"
       printf 'REQUIRED_DEGRADED=%s\n' "$req_deg"
@@ -243,4 +260,3 @@ cmd_verify() {
   return "$exit_rc"
 }
 
-# Agent-oriented deep-audit + full log directory .tar.xz bundler

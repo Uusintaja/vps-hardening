@@ -97,5 +97,9 @@ else
   fail "R-01 RESTIC_PROBE_LAST_ERR missing wrong-password text: ${RESTIC_PROBE_LAST_ERR:-empty}"
 fi
 
+
+# Case 7: rclone missing section -> rc=13 (P2-2)
+run_case "config-error-rc13" 13 'echo "rclone: Failed to create file system for gdrive_bak: didn'\''t find section in config file" >&2; exit 1' 
+
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

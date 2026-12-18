@@ -1,5 +1,16 @@
 # Changelog — Debian 13 VPS Hardening System
 
+## v4.3.0
+
+### 手动实测与离线审计闭环修复
+- **修复 `status` 父目录 `0700` 穿透导致误显全 `PENDING`**：`commands/status.sh` 向上检查 `STATE_DIR` 的各级现存父目录（如 `/var/lib/vps-hardening`）的读/执行权限，非 root 无权穿透时直接 fail-closed 报错并提示 `sudo ./harden.sh status`，不再静默输出全部 `PENDING`。
+- **P1-1（`bundle` 深度审计总体判定与退出码）**：新增 `DEEP_AUDIT_OVERALL=PASS|DEGRADED|FAIL|SKIPPED` 与 `BUNDLE_EXIT_CODE`（`PASS/SKIPPED -> 0`、`DEGRADED -> 2`、传 `--allow-degraded` 时 `DEGRADED -> 0`、`FAIL -> 1`），且任何结论下均照常完成 `.tar.xz` 打包输出路径与 SHA-256；判定表同步固化至 `docs/ARCHITECTURE.md`。
+- **P1-2（`ssh-audit` 单轮完整采集与退出码分类）**：移除丢弃 stdout 的第二轮调用，改为单轮完整采集 `ssh-audit -n localhost` 并记录 `ssh-audit --version` 与精确退出码，映射为 `PASS(0)/WARN(2)/FAIL(3)/CONNECTION_ERROR(1)/UNKNOWN`；遇 `rc=1` 自动等待 2s 重试一次并保留两轮完整输出。
+- **P1-3（容器 DNS 拉取诊断与准确代理提示）**：保留 `docker pull alpine` 的 stderr 与耗时至 `03_docker_dns.txt`，修正误导性提示为 `docker.service` systemd drop-in 代理、预拉取 `alpine` 或 `HARDEN_BUNDLE_OFFLINE=1`。
+- **P2-1（`20_unbound_dot` 非预存场景完整回滚与 `dig` 诊断）**：失败时删除新建的 `00-hardening.conf` 与 `limits.conf` 并 `systemctl disable --now unbound`；探针失败时输出脱敏 `dig` 响应与本次启动后的 `journalctl`。
+- **P2-2 / P2-3（Restic 配置校验与 apply 摘要口径）**：`validate_rclone_conf` 预检目标 `[<remote>]` INI section；`probe_restic_repo` 独立区分 `rc=13`（本地/rclone 配置错误）；`apply` 的 `summary.env` 新增 `SUMMARY_SCOPE=RUN_ONLY`、`OPTIONAL_FAILED_PLUGINS`、`NOT_RUN_COUNT`。
+- **P2-4 / P2-5 / R-2**：`verify --strict` 升级 `NOT_APPLIED -> FAIL` 时同步回写 `details/<id>.txt` 头部并在 `summary.env` 记录 `EXIT_CODE`；`bundle` 同时排除 `*.tar.xz` 与 `*.tar`；`sanitize_stream()` 新增 URL 敏感查询参数脱敏。
+
 ## v4.2.0
 
 ### 架构精简：薄总控 + 无序 `commands/` 子命令目录

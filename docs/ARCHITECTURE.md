@@ -1,6 +1,6 @@
-# Debian 13 VPS Hardening System — v4.2.0 架构与契约规范
+# Debian 13 VPS Hardening System — v4.3.0 架构与契约规范
 
-> 本文档为 **v4.2.0 插件化架构** 的权威设计规范与测试验收边界说明，面向维护者、操作员以及独立审计 Agent。
+> 本文档为 **v4.3.0 插件化架构** 的权威设计规范与测试验收边界说明，面向维护者、操作员以及独立审计 Agent。
 
 ---
 
@@ -18,7 +18,7 @@
 ## 2. 目录结构
 
 ```text
-vps-hardening-v4.2.0/
+vps-hardening-v4.3.0/
   harden.sh                       # 薄总控分发入口（<=200 行，仅负责参数路由、插件发现与日志目录初始化）
   04_nas_backup_ops.sh            # 本地 NAS 侧三端零知识抗勒索备份脚本（独立于 VPS 总控）
   commands/                       # 6 个无优先级子命令模块（按需加载，不带数字批次前缀）
@@ -154,10 +154,23 @@ vps-hardening-v4.2.0/
 
 ---
 
-## 8. v4.1.0 – v4.2.0 架构演进
+## 8. v4.1.0 – v4.3.0 架构演进
 
 - **轻量化网络探测 (`harden.sh netcheck`)**：只读检查代理、APT/Docker 镜像源、DoT 853 与显式 IPv4 NTS-KE 4460 连通性（缺失 `curl` 时自动回退 TCP/443）；支持 `HARDEN_HTTP_PROXY` / `HARDEN_HTTPS_PROXY` 透传（强制附带本地回环 `NO_PROXY` 且日志自动脱敏凭据）。
 - **低峰窗口强制自动重启**：`30_unattended_upgrades` 强制启用低峰自动重启（默认 `04:30`，无关闭开关），配合 `harden-reboot-guard.timer`（重启前 5 分钟 Webhook 预警）、`DefaultTimeoutStopSec=30s` 快速收敛与 `harden-boot-notify.service` 重启后回执。
 - **Agent 专用重型审计与打包 (`harden.sh bundle`)**：将重型验收（`verify --strict`、`ssh-audit`、`debsums -s`、容器 DNS 实测与脱敏主机快照）归档至 `/var/log/vps-hardening/deep-audit-<UTC>-pid<PID>/`，再将整个 `/var/log/vps-hardening/`（排除历史 `.tar.xz`）原子打包为 `.tar.xz` 并输出绝对路径与 SHA-256，供直接下载交由本地 Agent `grep` 分析。
 - **SOP v2.6 安全基线对齐**：`01_admin_sudo` 恢复 `wheel` 组全空不变量并清理残留 `/root/.ssh/authorized_keys`；`10_nftables` 恢复 IPv6 `/64` 前缀限速与 `update ... counter drop` 语义；`system_posture` 纳入 `/etc/ld.so.preload`、UID 0 唯一性与 AppArmor 检查。
 - **薄总控与 `commands/` 无序子命令拆分**：`harden.sh` 收敛为 156 行薄分发器，6 个平等无优先级的子命令（`apply`、`verify`、`bundle`、`netcheck`、`status`、`list`）独立拆至 `commands/*.sh` 按需加载，与严格按数字批次排序的 `plugins/<NN>_*.sh` 形成清晰边界。
+
+### 8.1 `bundle` 深度审计判定表（v4.3.0）
+
+| `DEEP_AUDIT_OVERALL` | 触发条件 | 默认退出码 | `--allow-degraded` 退出码 |
+| :--- | :--- | :---: | :---: |
+| `PASS` | `VERIFY_STRICT_RC=0`、`SSH_AUDIT_STATUS=PASS`、`DEBSUMS_RC=0`、`DOCKER_DNS_RC=0` | `0` | `0` |
+| `DEGRADED` | 无 `FAIL` 项，但存在 `SSH_AUDIT_STATUS` 为 `WARN`/`CONNECTION_ERROR`/`SKIPPED`/`UNKNOWN`，或 `DEBSUMS_RC=skipped` / `DOCKER_DNS_RC=skipped` | `2` | `0` |
+| `FAIL` | `VERIFY_STRICT_RC!=0`，或 `DEBSUMS_RC` 非 0（且非 skipped），或 `SSH_AUDIT_STATUS=FAIL`（`rc=3`），或 `DOCKER_DNS_RC` 非 0（且非 skipped） | `1` | `1` |
+| `SKIPPED` | 显式传入 `--skip-deep`（仅打包历史日志） | `0` | `0` |
+
+> 无论 `DEEP_AUDIT_OVERALL` 为 `PASS`、`DEGRADED` 还是 `FAIL`，`bundle` 均会照常完成 `.tar.xz` 打包并输出 `BUNDLE_COMPLETE=1`、`DEEP_AUDIT_OVERALL`、`BUNDLE_PATH` 与 `BUNDLE_SHA256`，确保离线排障与 Agent 审计证据始终可拉取。
+>
+> `apply` 的 `summary.env` 自 v4.3.0 起显式标注 `SUMMARY_SCOPE=RUN_ONLY`，并增加 `OPTIONAL_FAILED_PLUGINS` 与 `NOT_RUN_COUNT`；`verify --strict` 将 `required NOT_APPLIED` 升级为 `FAIL` 时会同步回写 `details/<id>.txt` 头部（`STATUS=FAIL` + `ORIGINAL_STATUS=NOT_APPLIED` + `STRICT_OVERRIDE=1`）；`status` 会向上检查 `STATE_DIR` 的各级现存父目录权限，杜绝因父目录 `0700` 导致的无权限误判全 `PENDING`。

@@ -211,5 +211,99 @@ else
   fail "v4.2.0 bundle test failed: rc=${rc_bskip} bpath=${BPATH} out=$(cat "${TMP}/bundle_skip.out")"
 fi
 
+# 11. v4.3.0 status fails closed when ancestor directory is 0000/untraversable (no silent all-PENDING)
+if (( EUID != 0 )); then
+  mkdir -p "${TMP}/locked_parent/state"
+  chmod 0000 "${TMP}/locked_parent"
+  set +e
+  HARDEN_STATE_DIR="${TMP}/locked_parent/state" HARDEN_LOG_BASE="${TMP}/log" HARDEN_ALLOW_NONROOT=1 \
+    "${ROOT_DIR}/harden.sh" status >"${TMP}/st_parent.out" 2>&1
+  rc_stp=$?
+  set -e
+  chmod 0700 "${TMP}/locked_parent"
+  if [[ "$rc_stp" -eq 1 ]] && grep -q 'permission denied' "${TMP}/st_parent.out" && ! grep -q 'PENDING' "${TMP}/st_parent.out"; then
+    pass "v4.3.0 status ancestor 0000 fails closed (rc=1, zero misleading PENDING)"
+  else
+    fail "v4.3.0 status ancestor fail-closed test failed: rc=${rc_stp} out=$(cat "${TMP}/st_parent.out")"
+  fi
+else
+  pass "v4.3.0 status ancestor check skipped under root (EUID=0)"
+fi
+
+# 12. v4.3.0 strict verify syncs details/<id>.txt header (P2-4) + EXIT_CODE (R-3)
+mkdir -p "${TMP}/p_strict_det" "${TMP}/log_strict_det" "${TMP}/st_strict_det"
+cat <<'EOF' > "${TMP}/p_strict_det/10_na.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  meta) printf 'PLUGIN_ID=10_na\nPLUGIN_BATCH=10\nPLUGIN_CRITICALITY=required\nPLUGIN_DESCRIPTION=test\n' ;;
+  apply) exit 0 ;;
+  verify)
+    { printf 'PLUGIN_ID=10_na\nUTC=2026-01-01T00:00:00Z\nSTATUS=NOT_APPLIED\nSUMMARY=not applied\n--- EVIDENCE ---\nnone\n'; } > "$2"
+    exit 3 ;;
+esac
+EOF
+chmod 0755 "${TMP}/p_strict_det/10_na.sh"
+set +e
+HARDEN_PLUGIN_DIR="${TMP}/p_strict_det" HARDEN_LOG_BASE="${TMP}/log_strict_det" HARDEN_STATE_DIR="${TMP}/st_strict_det" \
+  HARDEN_ALLOW_NONROOT=1 "${ROOT_DIR}/harden.sh" verify --strict >"${TMP}/v_str_det.out" 2>&1
+rc_vsd=$?
+set -e
+if [[ "$rc_vsd" -eq 1 ]] \
+   && grep -q '^STATUS=FAIL$' "${TMP}/log_strict_det/latest-verify/details/10_na.txt" \
+   && grep -q '^ORIGINAL_STATUS=NOT_APPLIED$' "${TMP}/log_strict_det/latest-verify/details/10_na.txt" \
+   && grep -q '^EXIT_CODE=1$' "${TMP}/log_strict_det/latest-verify/summary.env"; then
+  pass "v4.3.0 verify --strict syncs detail STATUS=FAIL + ORIGINAL_STATUS + EXIT_CODE"
+else
+  fail "v4.3.0 verify --strict detail sync failed: rc=${rc_vsd}"
+fi
+
+# 13. v4.3.0 apply summary records SUMMARY_SCOPE=RUN_ONLY, OPTIONAL_FAILED_PLUGINS, NOT_RUN_COUNT (P2-2/P2-3)
+mkdir -p "${TMP}/p_apply_meta" "${TMP}/log_apply_meta" "${TMP}/st_apply_meta"
+cat <<'EOF' > "${TMP}/p_apply_meta/10_opt_fail.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  meta) printf 'PLUGIN_ID=10_opt_fail\nPLUGIN_BATCH=10\nPLUGIN_CRITICALITY=optional\nPLUGIN_DESCRIPTION=opt fail\n' ;;
+  apply) exit 1 ;;
+  verify) exit 0 ;;
+esac
+EOF
+chmod 0755 "${TMP}/p_apply_meta/10_opt_fail.sh"
+set +e
+HARDEN_PLUGIN_DIR="${TMP}/p_apply_meta" HARDEN_LOG_BASE="${TMP}/log_apply_meta" HARDEN_STATE_DIR="${TMP}/st_apply_meta" \
+  HARDEN_LOCK_FILE="${TMP}/lock_apply_meta" HARDEN_ALLOW_NONROOT=1 "${ROOT_DIR}/harden.sh" apply >"${TMP}/am.out" 2>&1
+rc_am=$?
+set -e
+if [[ "$rc_am" -eq 0 ]] \
+   && grep -q '^SUMMARY_SCOPE=RUN_ONLY$' "${TMP}/log_apply_meta/latest-apply/summary.env" \
+   && grep -q '^OPTIONAL_FAILED_PLUGINS=10_opt_fail$' "${TMP}/log_apply_meta/latest-apply/summary.env" \
+   && grep -q '^NOT_RUN_COUNT=0$' "${TMP}/log_apply_meta/latest-apply/summary.env"; then
+  pass "v4.3.0 apply summary records SUMMARY_SCOPE=RUN_ONLY, OPTIONAL_FAILED_PLUGINS, NOT_RUN_COUNT"
+else
+  fail "v4.3.0 apply summary metadata check failed: rc=${rc_am}"
+fi
+
+# 14. v4.3.0 bundle excludes *.tar, prints DEEP_AUDIT_OVERALL, + R-2 URL query redaction + P2-1/P2-2 guards
+mkdir -p "${TMP}/bundle_log"
+touch "${TMP}/bundle_log/legacy.tar"
+set +e
+HARDEN_LOG_BASE="${TMP}/bundle_log" HARDEN_ALLOW_NONROOT=1 \
+  "${ROOT_DIR}/harden.sh" bundle --skip-deep --allow-degraded >"${TMP}/bundle_v43.out" 2>&1
+rc_b43=$?
+set -e
+b43_path="$(awk -F= '$1=="BUNDLE_PATH"{print $2}' "${TMP}/bundle_v43.out" | head -n 1)"
+san_q="$(printf 'https://example.com/dl?sig=mysecret123&X-Amz-Signature=deadbeef&ok=1\n' | sanitize_stream)"
+if [[ "$rc_b43" -eq 0 && -f "$b43_path" ]] \
+   && grep -q '^DEEP_AUDIT_OVERALL=SKIPPED$' "${TMP}/bundle_v43.out" \
+   && ! tar -tJf "$b43_path" | grep -q 'legacy\.tar$' \
+   && [[ "$san_q" != *"mysecret123"* && "$san_q" != *"deadbeef"* && "$san_q" == *"ok=1"* ]] \
+   && grep -q 'systemctl disable --now unbound' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
+   && grep -q 'missing required' "${ROOT_DIR}/plugins/40_restic_backup.sh"; then
+  pass "v4.3.0 bundle --allow-degraded/*.tar exclusion, R-2 query redaction, P2-1/P2-2 guards verified"
+else
+  fail "v4.3.0 bundle/redaction/guard check failed: rc=${rc_b43} san=${san_q}"
+fi
+
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# harden.sh (v4.2.0) - Thin Orchestrator for Plugin-Based VPS Hardening System
+# harden.sh (v4.3.0) - Thin Orchestrator for Plugin-Based VPS Hardening System
 # Pure ASCII English CLI | Subprocess Plugin Isolation | Verify & Agent Bundle
 # ==============================================================================
 set -Eeuo pipefail
@@ -44,6 +44,7 @@ Options for 'verify':
 
 Options for 'bundle':
   --skip-deep       Pack existing logs into .tar.xz without running heavy deep-audit checks
+  --allow-degraded  Return rc=0 instead of rc=2 when DEEP_AUDIT_OVERALL=DEGRADED
   --out <dir>       Output directory for the .tar.xz archive (default: $HARDEN_LOG_BASE)
 
 Network / Tuning Environment Variables:

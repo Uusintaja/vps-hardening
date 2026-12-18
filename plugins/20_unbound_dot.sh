@@ -63,7 +63,18 @@ cleanup_dns() {
       fi
       systemctl restart unbound 2>/dev/null || true
     else
-      systemctl stop unbound 2>/dev/null || true
+      warn "Rolling back newly staged unbound configuration and service..."
+      systemctl disable --now unbound 2>/dev/null || true
+      if [[ "${UNBOUND_HAD_CONF:-0}" -eq 0 ]]; then
+        rm -f /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null || true
+      elif [[ -f "${UNBOUND_BAK:-}" ]]; then
+        cp -a "$UNBOUND_BAK" /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null || true
+      fi
+      if [[ "${UNBOUND_LIMITS_CREATED:-0}" -eq 1 ]]; then
+        rm -f /etc/systemd/system/unbound.service.d/limits.conf 2>/dev/null || true
+        rmdir /etc/systemd/system/unbound.service.d 2>/dev/null || true
+      fi
+      systemctl daemon-reload 2>/dev/null || true
       if [[ "${RESOLVED_WAS_ENABLED:-0}" -eq 1 ]]; then
         systemctl enable systemd-resolved 2>/dev/null || true
       fi
@@ -101,9 +112,24 @@ resolve_dot_upstreams() {
 }
 
 emit_unbound_diag() {
+  local probe_label="${1:-}"
+  local probe_rc="${2:-}"
+  local probe_out="${3:-}"
+  if [[ -n "$probe_label" ]]; then
+    warn "Unbound probe '${probe_label}' failed (rc=${probe_rc}):"
+    if [[ -n "$probe_out" ]]; then
+      printf '%s\n' "$probe_out" | head -n 25 | sanitize_stream | sed 's/^/[dig] /' >&2 || true
+    else
+      warn "[dig] (empty output)"
+    fi
+  fi
   if command -v journalctl >/dev/null 2>&1; then
-    warn "Recent unbound journal entries (diagnostics for DoT/TLS/port-853 issues):"
-    journalctl -u unbound -n 15 --no-pager 2>/dev/null | sed 's/^/[unbound] /' >&2 || true
+    warn "Recent unbound journal entries (since ${UNBOUND_START_UTC:-start}):"
+    if [[ -n "${UNBOUND_START_UTC:-}" ]]; then
+      journalctl -u unbound --since "$UNBOUND_START_UTC" -n 20 --no-pager 2>/dev/null | sed 's/^/[unbound] /' >&2 || true
+    else
+      journalctl -u unbound -n 15 --no-pager 2>/dev/null | sed 's/^/[unbound] /' >&2 || true
+    fi
   fi
 }
 
@@ -195,6 +221,8 @@ EOF
     done
   } > /etc/unbound/unbound.conf.d/00-hardening.conf
 
+  UNBOUND_LIMITS_CREATED=0
+  [[ ! -e /etc/systemd/system/unbound.service.d/limits.conf ]] && UNBOUND_LIMITS_CREATED=1
   install -d -m 0755 /etc/systemd/system/unbound.service.d
   cat <<'EOF' > /etc/systemd/system/unbound.service.d/limits.conf
 [Service]
@@ -202,26 +230,35 @@ MemoryMax=256M
 Restart=on-failure
 EOF
 
+  UNBOUND_START_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
   unbound-checkconf
   systemctl daemon-reload
   systemctl enable --now unbound
   systemctl restart unbound
 
   # Mandatory DNSSEC AD + critical domain probe BEFORE locking /etc/resolv.conf
-  local dig_ad
-  dig_ad="$(dig @127.0.0.1 example.com +dnssec +time=5 +tries=3 2>/dev/null || true)"
-  if ! grep -q 'flags:.* ad' <<< "$dig_ad"; then
+  local dig_ad="" dig_rc=0
+  if dig_ad="$(dig @127.0.0.1 example.com +dnssec +time=5 +tries=3 2>&1)"; then
+    dig_rc=0
+  else
+    dig_rc=$?
+  fi
+  if [[ "$dig_rc" -ne 0 ]] || ! grep -q 'flags:.* ad' <<< "$dig_ad"; then
     err "Local Unbound did not return DNSSEC AD flag for example.com; refusing to touch /etc/resolv.conf."
-    emit_unbound_diag
+    emit_unbound_diag "example.com +dnssec" "$dig_rc" "$dig_ad"
     exit 1
   fi
 
-  local domain dig_res
+  local domain dig_res="" dom_rc=0
   for domain in example.com deb.debian.org download.docker.com registry-1.docker.io; do
-    dig_res="$(dig @127.0.0.1 "$domain" +dnssec +short +time=5 +tries=3 2>/dev/null || true)"
-    if [[ -z "$dig_res" ]]; then
+    if dig_res="$(dig @127.0.0.1 "$domain" +dnssec +short +time=5 +tries=3 2>&1)"; then
+      dom_rc=0
+    else
+      dom_rc=$?
+    fi
+    if [[ "$dom_rc" -ne 0 || -z "$dig_res" ]]; then
       err "Local Unbound failed to resolve ${domain}; refusing to touch /etc/resolv.conf."
-      emit_unbound_diag
+      emit_unbound_diag "${domain} +short" "$dom_rc" "$dig_res"
       exit 1
     fi
   done

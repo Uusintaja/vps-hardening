@@ -1,15 +1,26 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/status.sh (v4.2.0) - Show saved plugin states and latest run summaries (lockless, zero writes)
+# commands/status.sh (v4.3.0) - Show saved plugin states and latest run summaries (lockless, zero writes)
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 
 cmd_status() {
-  # Fail-closed if state directory exists but cannot be traversed/read (e.g. non-root reading 0700 dir)
-  if [[ -e "$STATE_DIR" && ( ! -r "$STATE_DIR" || ! -x "$STATE_DIR" ) ]]; then
-    err "Cannot read state directory ${STATE_DIR} (permission denied). Run with sudo: sudo ./harden.sh status"
-    return 1
-  fi
+  # Fail-closed if STATE_DIR or any existing ancestor directory (e.g. /var/lib/vps-hardening 0700)
+  # cannot be read/traversed by the current user, preventing silent all-PENDING misreads.
+  local check_path="$STATE_DIR"
+  while true; do
+    if [[ -e "$check_path" ]]; then
+      if [[ ! -r "$check_path" || ! -x "$check_path" ]]; then
+        err "Cannot access state directory ${STATE_DIR} (permission denied on ${check_path}). Run with sudo: sudo ./harden.sh status"
+        return 1
+      fi
+      break
+    fi
+    local parent
+    parent="$(dirname -- "$check_path")"
+    [[ "$parent" == "$check_path" ]] && break
+    check_path="$parent"
+  done
 
   local plugins_tsv
   plugins_tsv="$(discover_plugins)"
@@ -51,5 +62,3 @@ cmd_status() {
     cat "${LOG_BASE}/latest-verify/summary.env"
   fi
 }
-
-# Built-in cross-cutting host posture check for verify subsystem (zero side effects)

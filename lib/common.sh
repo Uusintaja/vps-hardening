@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.2.0)
+# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.3.0)
 # ==============================================================================
 
 # Guard against double-sourcing
 [[ -n "${_VPS_HARDEN_COMMON_LOADED:-}" ]] && return 0
 _VPS_HARDEN_COMMON_LOADED=1
 
-HARDEN_VERSION="v4.2.0"
+HARDEN_VERSION="v4.3.0"
 RESTIC_PROBE_LAST_ERR=""
 
 # Pure ASCII logging helpers
@@ -69,6 +69,7 @@ sanitize_stream() {
     -e $'s/\x1b\\[[0-9;]*[a-zA-Z]//g' \
     -e 's#((https?|socks5h?)://)[^/@[:space:]]+:[^/@[:space:]]+@#\1***:***@#g' \
     -e 's#https?://[^[:space:]"'"'"']*(webhook|hook|bot|token|key)[^[:space:]"'"'"']*#[REDACTED_URL]#Ig' \
+    -e 's#([?&](token|key|api_key|apikey|sig|signature|secret|auth|access_token|X-Amz-Signature)=)[^&[:space:]"'"'"']+#\1[REDACTED]#Ig' \
     -e 's#(Authorization[[:space:]]*:[[:space:]]*Bearer)[[:space:]]+[^[:space:]]+#\1 [REDACTED]#Ig' \
     -e 's#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)"[^"]*"#\1"[REDACTED]"#Ig' \
     -e 's#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)[^[:space:]"'"'"']+#\1[REDACTED]#Ig'
@@ -192,6 +193,7 @@ svc_state() {
 #   0  = reachable & initialized
 #   10 = reachable & uninitialized (ONLY rc=10 + explicit missing-repo message, no net/auth error)
 #   12 = reachable & wrong password / no matching key in repository (R-01)
+#   13 = local/rclone configuration error (e.g. missing remote section in rclone.conf; P2-2)
 #   1  = unreachable / timeout / network / remote auth failure / error
 probe_restic_repo() {
   local env_file="${1:-/etc/restic/env}"
@@ -216,6 +218,11 @@ probe_restic_repo() {
   # Explicit wrong password / key mismatch (rc=12) separated from network/timeout errors (R-01)
   if (( rc == 12 )) || grep -qiE 'wrong password or no key found' <<< "$out"; then
     return 12
+  fi
+
+  # Local/rclone configuration errors (rc=13) separated from network/timeout errors (P2-2)
+  if grep -qiE "didn't find section|failed to create file system|config file.*not found" <<< "$out"; then
+    return 13
   fi
 
   # Non-10 exit codes are failures
