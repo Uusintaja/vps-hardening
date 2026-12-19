@@ -42,10 +42,31 @@ cmd_apply() {
   fi
 
   if ! id "$admin_user" >/dev/null 2>&1; then
-    adduser --gecos "" "$admin_user" </dev/tty >/dev/tty 2>&1
+    if [[ "${HARDEN_FORCE_STDIN:-0}" -ne 1 ]] && { true </dev/tty >/dev/tty; } 2>/dev/null; then
+      adduser --gecos "" "$admin_user" </dev/tty >/dev/tty 2>&1
+    else
+      adduser --gecos "" "$admin_user"
+    fi
     ok "Created admin user: ${admin_user}"
   else
-    info "User ${admin_user} already exists; ensuring sudo membership."
+    info "User ${admin_user} already exists; ensuring sudo membership and password status."
+    local pw_state=""
+    pw_state="$(passwd -S "$admin_user" 2>/dev/null | awk '{print $2}' || true)"
+    if [[ "$pw_state" != "P" ]]; then
+      warn "Existing user '${admin_user}' has no usable sudo password (passwd -S state='${pw_state:-unknown}')."
+      warn "A usable password is required before removing NOPASSWD cloud-init sudoers rules (F-04)."
+      if [[ "${HARDEN_FORCE_STDIN:-0}" -ne 1 ]] && { true </dev/tty >/dev/tty; } 2>/dev/null; then
+        passwd "$admin_user" </dev/tty >/dev/tty 2>&1
+      else
+        passwd "$admin_user"
+      fi
+      pw_state="$(passwd -S "$admin_user" 2>/dev/null | awk '{print $2}' || true)"
+      if [[ "$pw_state" != "P" ]]; then
+        err "User '${admin_user}' still has no usable password (state='${pw_state:-unknown}'); aborting to prevent sudo lockout."
+        exit 1
+      fi
+      ok "Password set and verified for existing user '${admin_user}'"
+    fi
   fi
 
   # Keep wheel group EMPTY per SOP v2.6 so pam_wheel.so blocks direct 'su' for everyone
@@ -155,10 +176,10 @@ EOF
     warn "If you ran this via sudo from a drained account, switch to '${admin_user}' for subsequent SSH/sudo sessions."
   fi
 
-  # Remove residual /root/.ssh/authorized_keys once admin_user's key is verified present
-  if [[ -s "${home_dir}/.ssh/authorized_keys" && -e /root/.ssh/authorized_keys ]]; then
-    rm -f /root/.ssh/authorized_keys
-    ok "Removed residual /root/.ssh/authorized_keys (admin_user SSH key is in place)"
+  # Defer /root/.ssh/authorized_keys removal to 02_openssh_pq Gate 2 confirmation
+  # so root SSH recovery remains available until admin SSH + sudo is verified (F-04).
+  if [[ -e /root/.ssh/authorized_keys ]]; then
+    info "Keeping /root/.ssh/authorized_keys until 02_openssh_pq Gate 2 confirms admin SSH + sudo."
   fi
 
   cat <<'EOF' > /etc/logrotate.d/sudo

@@ -53,7 +53,9 @@ cmd_apply() {
     local existing_url=""
     existing_url="$(bash -c 'source /etc/alert-webhook.env 2>/dev/null || true; printf "%s" "${WEBHOOK_URL:-}"' 2>/dev/null || true)"
     if [[ "$existing_url" =~ ^https?://[^[:space:]]+$ ]]; then
-      info "Existing valid /etc/alert-webhook.env found (URL hidden); preserving."
+      chown root:root /etc/alert-webhook.env
+      chmod 0600 /etc/alert-webhook.env
+      info "Existing valid /etc/alert-webhook.env found (URL hidden); enforced 0600 root:root and preserved."
       keep_existing=1
     else
       warn "Existing /etc/alert-webhook.env has invalid URL; backing up and prompting for new config."
@@ -158,11 +160,11 @@ EOF
   self_test_rc=$?
   set -e
   self_test_http="${self_test_http//[^0-9]/}"
-  if (( self_test_rc != 0 )); then
-    err "Webhook self-test delivery failed (rc=${self_test_rc}, http_status=${self_test_http:-000})."
+  if (( self_test_rc != 0 )) || [[ ! "$self_test_http" =~ ^2[0-9][0-9]$ ]]; then
+    err "Webhook self-test delivery failed or non-2xx response (rc=${self_test_rc}, http_status=${self_test_http:-000})."
     exit 1
   fi
-  ok "Webhook self-test endpoint accepted request (HTTP ${self_test_http:-2xx})"
+  ok "Webhook self-test endpoint accepted request (HTTP ${self_test_http})"
 
   if [[ "${HARDEN_WEBHOOK_ASSUME_RECEIVED:-0}" == "1" ]]; then
     warn "HARDEN_WEBHOOK_ASSUME_RECEIVED=1 set; skipping interactive alert receipt confirmation."

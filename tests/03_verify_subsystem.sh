@@ -36,7 +36,12 @@ fi
 
 PDIR="${TMP}/plugins"
 LDIR="${TMP}/logs"
-mkdir -p "$PDIR" "$LDIR"
+mkdir -p "$PDIR" "$LDIR" "${TMP}/aa_ok"
+cat > "${TMP}/aa_ok/aa-status" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod 0755 "${TMP}/aa_ok/aa-status"
 
 cat > "${PDIR}/10_req_ok.sh" << EOF
 #!/usr/bin/env bash
@@ -71,7 +76,7 @@ chmod 0755 "${PDIR}"/*.sh
 
 # 2. Default verify (non-strict): required NOT_APPLIED -> INCOMPLETE (rc=0)
 set +e
-HARDEN_PLUGIN_DIR="$PDIR" HARDEN_LOG_BASE="$LDIR" \
+PATH="${TMP}/aa_ok:$PATH" HARDEN_ALLOW_NONROOT=1 HARDEN_PLUGIN_DIR="$PDIR" HARDEN_LOG_BASE="$LDIR" \
   "${ROOT_DIR}/harden.sh" verify >"${TMP}/v_def.out" 2>&1
 rc_def=$?
 set -e
@@ -81,7 +86,7 @@ if [[ $rc_def -eq 0 ]] \
    && grep -q 'OVERALL: INCOMPLETE' "${TMP}/v_def.out" \
    && grep -q '^OVERALL=INCOMPLETE$' "${VDIR}/summary.env" \
    && grep -q $'20_req_na\trequired\tNOT_APPLIED\t' "${VDIR}/checks.tsv" \
-   && grep -q $'system_posture\toptional\t' "${VDIR}/checks.tsv" \
+   && grep -q $'system_posture\trequired\t' "${VDIR}/checks.tsv" \
    && grep -qx -- '--- EVIDENCE ---' "${VDIR}/details/10_req_ok.txt" \
    && grep -qx -- '--- LISTENING_SOCKETS ---' "${VDIR}/details/system_posture.txt"; then
   pass "default verify marks NOT_APPLIED cleanly, produces INCOMPLETE (rc=0), valid detail headers"
@@ -91,7 +96,7 @@ fi
 
 # 3. Strict verify (--strict): required NOT_APPLIED promoted to FAIL -> OVERALL=FAIL (rc=1)
 set +e
-HARDEN_PLUGIN_DIR="$PDIR" HARDEN_LOG_BASE="$LDIR" \
+PATH="${TMP}/aa_ok:$PATH" HARDEN_ALLOW_NONROOT=1 HARDEN_PLUGIN_DIR="$PDIR" HARDEN_LOG_BASE="$LDIR" \
   "${ROOT_DIR}/harden.sh" verify --strict >"${TMP}/v_strict.out" 2>&1
 rc_strict=$?
 set -e
@@ -122,7 +127,7 @@ EOF
 chmod 0755 "${PDIR_DEG}/20_req_deg.sh"
 
 set +e
-HARDEN_PLUGIN_DIR="$PDIR_DEG" HARDEN_LOG_BASE="${TMP}/logs_deg" \
+PATH="${TMP}/aa_ok:$PATH" HARDEN_ALLOW_NONROOT=1 HARDEN_PLUGIN_DIR="$PDIR_DEG" HARDEN_LOG_BASE="${TMP}/logs_deg" \
   "${ROOT_DIR}/harden.sh" verify --strict >"${TMP}/v_deg_strict.out" 2>&1
 rc_deg_strict=$?
 set -e
@@ -136,7 +141,7 @@ fi
 
 # 5. Real 12-plugin read-only verify: detail headers + exact summary counts
 set +e
-SKIP_NET_PREFLIGHT=1 HARDEN_LOG_BASE="${TMP}/real_logs" \
+HARDEN_ALLOW_NONROOT=1 HARDEN_LOG_BASE="${TMP}/real_logs" \
   "${ROOT_DIR}/harden.sh" verify >"${TMP}/v_real.out" 2>"${TMP}/v_real.err"
 rc_real=$?
 set -e
@@ -158,8 +163,9 @@ base_req_na="$(awk -F= '$1=="REQUIRED_NOT_APPLIED"{print $2}' "${REAL_VDIR}/summ
 if [[ -f "${REAL_VDIR}/summary.env" && -f "${REAL_VDIR}/checks.tsv" ]] \
    && ! grep -qi 'invalid option' "${TMP}/v_real.out" "${TMP}/v_real.err" \
    && grep -qx -- '--- LISTENING_SOCKETS ---' "${REAL_VDIR}/details/system_posture.txt" \
-   && [[ $bad_details -eq 0 && "$base_req_deg" -eq 0 ]]; then
-  pass "real 12-plugin verify wrote valid evidence headers and REQUIRED_DEGRADED=0 (rc=${rc_real})"
+   && grep -q 'not_applied)' "${TMP}/v_real.out" \
+   && [[ $bad_details -eq 0 ]]; then
+  pass "real 12-plugin verify wrote valid evidence headers and complete opt_na summary (rc=${rc_real})"
 else
   fail "real 12-plugin verify defect: rc=${rc_real} bad_details=${bad_details} req_deg=${base_req_deg} err=$(cat "${TMP}/v_real.err")"
 fi
@@ -182,7 +188,7 @@ EOF
 chmod 0755 "${INJ_PDIR}/15_injected_fail.sh"
 
 set +e
-SKIP_NET_PREFLIGHT=1 HARDEN_PLUGIN_DIR="$INJ_PDIR" HARDEN_LOG_BASE="${TMP}/inj_logs" \
+HARDEN_ALLOW_NONROOT=1 HARDEN_PLUGIN_DIR="$INJ_PDIR" HARDEN_LOG_BASE="${TMP}/inj_logs" \
   "${ROOT_DIR}/harden.sh" verify >"${TMP}/v_inj.out" 2>&1
 rc_inj=$?
 set -e
@@ -205,7 +211,7 @@ if [[ ! -f /etc/ssh/sshd_config.d/00-hardening.conf ]]; then
     os_id="${ID:-unknown}"; os_ver="${VERSION_ID:-unknown}"
   fi
   set +e
-  SKIP_NET_PREFLIGHT=1 HARDEN_LOG_BASE="${TMP}/real_logs_strict" \
+  HARDEN_ALLOW_NONROOT=1 HARDEN_LOG_BASE="${TMP}/real_logs_strict" \
     "${ROOT_DIR}/harden.sh" verify --strict >"${TMP}/v_real_strict.out" 2>"${TMP}/v_real_strict.err"
   rc_rs=$?
   set -e
@@ -227,6 +233,27 @@ if [[ ! -f /etc/ssh/sshd_config.d/00-hardening.conf ]]; then
       fail "unhardened host strict mismatch: rc_rs=$rc_rs strict_fail=$strict_req_fail"
     fi
   fi
+fi
+
+# 8. F-07/P2-5: AppArmor disabled degrades required system_posture and blocks verify --strict (rc=2)
+mkdir -p "${TMP}/aa_bad" "${TMP}/p_aa"
+cat > "${TMP}/aa_bad/aa-status" << 'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod 0755 "${TMP}/aa_bad/aa-status"
+cp "${PDIR}/10_req_ok.sh" "${TMP}/p_aa/"
+set +e
+PATH="${TMP}/aa_bad:$PATH" HARDEN_ALLOW_NONROOT=1 HARDEN_PLUGIN_DIR="${TMP}/p_aa" HARDEN_LOG_BASE="${TMP}/logs_aa" \
+  "${ROOT_DIR}/harden.sh" verify --strict >"${TMP}/v_aa.out" 2>&1
+rc_aa=$?
+set -e
+if [[ $rc_aa -eq 2 ]] \
+   && grep -q '^OVERALL=FAIL_DEGRADED$' "${TMP}/logs_aa/latest-verify/summary.env" \
+   && grep -q $'system_posture\trequired\tDEGRADED\t.*apparmor=disabled' "${TMP}/logs_aa/latest-verify/checks.tsv"; then
+  pass "F-07/P2-5 AppArmor disabled degrades required system_posture and blocks verify --strict (rc=2)"
+else
+  fail "F-07/P2-5 AppArmor disabled check failed: rc=$rc_aa out=$(cat "${TMP}/v_aa.out")"
 fi
 
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

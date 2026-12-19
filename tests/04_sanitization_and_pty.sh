@@ -25,6 +25,10 @@ RAW_IN+=$'Authorization: Bearer eyJhbGciOi.BEARER_SECRET.sig\n'
 RAW_IN+=$'RESTIC_PASSWORD=SuperSecretPass123\n'
 RAW_IN+=$'token=plain_token_secret_456\n'
 RAW_IN+=$'API_KEY="quoted_api_secret_789"\n'
+RAW_IN+=$"SINGLE_API_KEY='sk_live_SingleQuotedSecret12345'\n"
+RAW_IN+=$"SINGLE_PASSWORD=$'MySingleQuotedPass99!'\n"
+RAW_IN+=$'ntfy_endpoint=https://ntfy.sh/ops-private-alert-topic-8842\n'
+RAW_IN+=$'bark_endpoint=https://api.day.app/AbCdEfGhIjKlMnOpQrStUv/\n'
 RAW_IN+=$'NORMAL_DIAG_LINE=keep_me_visible\n'
 
 CLEAN_OUT="$(printf '%s' "$RAW_IN" | sanitize_stream)"
@@ -36,6 +40,10 @@ if grep -q 'NORMAL_DIAG_LINE=keep_me_visible' <<< "$CLEAN_OUT" \
    && ! grep -q 'SuperSecretPass123' <<< "$CLEAN_OUT" \
    && ! grep -q 'plain_token_secret_456' <<< "$CLEAN_OUT" \
    && ! grep -q 'quoted_api_secret_789' <<< "$CLEAN_OUT" \
+   && ! grep -q 'sk_live_SingleQuotedSecret12345' <<< "$CLEAN_OUT" \
+   && ! grep -q 'MySingleQuotedPass99!' <<< "$CLEAN_OUT" \
+   && ! grep -q 'ops-private-alert-topic-8842' <<< "$CLEAN_OUT" \
+   && ! grep -q 'AbCdEfGhIjKlMnOpQrStUv' <<< "$CLEAN_OUT" \
    && ! grep -q $'\033' <<< "$CLEAN_OUT"; then
   pass "sanitize_stream strips ANSI and redacts URL creds, webhooks, Bearer, and KV secrets"
 else
@@ -78,6 +86,27 @@ EOF
 else
   pass "script(1) not installed; skipped PTY sub-check"
 fi
+# 2b. F-09: setsid without controlling terminal falls back cleanly to stdin (zero /dev/tty ENXIO)
+if command -v setsid >/dev/null 2>&1; then
+  set +e
+  printf 'y\n' | setsid -w bash -c '
+    unset HARDEN_FORCE_STDIN
+    source "'"${ROOT_DIR}/lib/common.sh"'"
+    if tty_confirm "Confirm via stdin without CTTY"; then
+      echo "NOCTTY_YES_OK"
+    fi
+  ' >"${TMP}/noctty.out" 2>&1
+  rc_noctty=$?
+  set -e
+  if [[ $rc_noctty -eq 0 ]] && grep -q 'NOCTTY_YES_OK' "${TMP}/noctty.out" && ! grep -qi 'No such device or address' "${TMP}/noctty.out"; then
+    pass "F-09 setsid without controlling terminal falls back cleanly to stdin (zero /dev/tty ENXIO)"
+  else
+    fail "F-09 setsid stdin fallback failed: rc=${rc_noctty} out=$(cat "${TMP}/noctty.out")"
+  fi
+else
+  pass "setsid not installed; skipped F-09 sub-check"
+fi
+
 
 # 3. SIGTERM -> rc=143, OUTCOME=SIGNALED, SIGNAL=TERM, and lock released immediately
 PDIR="${TMP}/plugins"

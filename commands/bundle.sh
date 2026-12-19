@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/bundle.sh (v4.3.1) - Agent deep-audit runner and atomic .tar.xz log packager
+# commands/bundle.sh (v4.3.2) - Agent deep-audit runner and atomic .tar.xz log packager
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 
@@ -71,11 +71,11 @@ cmd_bundle() {
     rm -f "$verify_tmp"
     info "Running heavy deep-audit checks into ${deep_dir}..."
 
-    # 1. ssh-audit localhost (single-pass full capture + rc classification + 1 retry on CONNECTION_ERROR; P1-2)
+    # 1. ssh-audit 127.0.0.1 (single-pass full capture + rc classification + 1 retry on CONNECTION_ERROR; P1-2/F-05/P3-1)
     if command -v ssh-audit >/dev/null 2>&1; then
       local sa_ver sa_rc=0 sa_raw="${deep_dir}/01_ssh_audit.raw"
-      sa_ver="$(ssh-audit --version 2>&1 | sanitize_stream | head -n 1 || true)"; sa_ver="${sa_ver:-UNKNOWN}"
-      if safe_timeout 25 ssh-audit -n localhost > "$sa_raw" 2>&1; then
+      sa_ver="$(ssh-audit --version 2>&1 | sanitize_stream | head -n 1 | sed 's/^#[[:space:]]*//' || true)"; sa_ver="${sa_ver:-UNKNOWN}"
+      if safe_timeout 25 ssh-audit -n 127.0.0.1 > "$sa_raw" 2>&1; then
         sa_rc=0
       else
         sa_rc=$?
@@ -86,7 +86,7 @@ cmd_bundle() {
         {
           printf '\n=== RETRY ATTEMPT 2 (after rc=1 CONNECTION_ERROR) ===\n'
         } >> "$sa_raw"
-        if safe_timeout 25 ssh-audit -n localhost >> "$sa_raw" 2>&1; then
+        if safe_timeout 25 ssh-audit -n 127.0.0.1 >> "$sa_raw" 2>&1; then
           sa_rc=0
         else
           sa_rc=$?
@@ -251,7 +251,10 @@ cmd_bundle() {
   fi
 
   local target_dir="${out_dir:-$LOG_BASE}"
-  install -d -m 0700 "$target_dir" 2>/dev/null || true
+  # Never chmod an existing target directory (e.g. /tmp 1777); only create if absent (F-01)
+  if [[ ! -d "$target_dir" ]]; then
+    install -d -m 0700 "$target_dir" 2>/dev/null || true
+  fi
   if [[ ! -w "$target_dir" ]]; then
     err "Output directory is not writable: ${target_dir}"
     return 1
@@ -290,8 +293,8 @@ cmd_bundle() {
   [[ -n "$deep_dir" ]] && printf 'DEEP_AUDIT_DIR=%s\n' "$deep_dir"
   printf 'Download example: scp <admin>@<vps>:%s .\n' "$archive_path"
   if [[ -n "${SUDO_USER:-}" && "$target_dir" == "$LOG_BASE" ]]; then
-    printf 'Note: %s is root-only (0700). To download via scp as %s, re-run with --out /tmp or copy via: sudo install -m 0600 -o %s %s /tmp/\n' \
-      "$LOG_BASE" "$SUDO_USER" "$SUDO_USER" "$archive_path"
+    printf 'Note: %s is root-only (0700). To download via scp as %s, copy via: sudo install -m 0600 -o %s %s /home/%s/\n' \
+      "$LOG_BASE" "$SUDO_USER" "$SUDO_USER" "$archive_path" "$SUDO_USER"
   fi
   return "$bundle_exit_rc"
 }

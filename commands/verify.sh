@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/verify.sh (v4.3.1) - Independent read-only live verification and system posture audit
+# commands/verify.sh (v4.3.2) - Independent read-only live verification and system posture audit
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 
@@ -20,17 +20,17 @@ run_system_posture_check() {
     notes+=("reboot-required")
   fi
 
-  # Zero-cost SOP v2.6 baseline checks: /etc/ld.so.preload, UID 0, AppArmor
+  # Zero-cost SOP v2.6 baseline checks: /etc/ld.so.preload, UID 0, AppArmor (F-07/P2-5)
   if [[ -s /etc/ld.so.preload ]]; then
     ld_preload_st="non-empty"
-    status="DEGRADED"
+    status="FAIL"
     notes+=("ld-so-preload-present")
   fi
 
   if [[ -r /etc/passwd ]]; then
     uid0_users="$(awk -F: '$3 == 0 {print $1}' /etc/passwd | tr '\n' ' ' | xargs || true)"
     if [[ -n "$uid0_users" && "$uid0_users" != "root" ]]; then
-      status="DEGRADED"
+      status="FAIL"
       notes+=("extra-uid0:${uid0_users}")
     fi
   fi
@@ -41,6 +41,12 @@ run_system_posture_check() {
     else
       apparmor_st="disabled"
     fi
+  fi
+  if [[ "$apparmor_st" != "enabled" ]]; then
+    if [[ "$status" == "PASS" ]]; then
+      status="DEGRADED"
+    fi
+    notes+=("apparmor=${apparmor_st}")
   fi
 
   if command -v ss >/dev/null 2>&1; then
@@ -86,8 +92,25 @@ cmd_verify() {
     esac
   done
 
+  if [[ "$ALLOW_NONROOT" -ne 1 && "${EUID}" -ne 0 ]]; then
+    err "Run 'verify' as root or via sudo: sudo ./harden.sh verify"
+    return 1
+  fi
+
   local plugins_tsv
   plugins_tsv="$(discover_plugins)"
+
+  # Pre-check --only match BEFORE creating log dir or touching latest-verify (F-12)
+  if [[ -n "$only_id" ]]; then
+    local pre_matched=0
+    while IFS=$'\t' read -r _b _f _fp _pid _c _d; do
+      [[ -n "$_pid" && "$_pid" == "$only_id" ]] && { pre_matched=1; break; }
+    done <<< "$plugins_tsv"
+    if [[ "$pre_matched" -eq 0 ]]; then
+      err "Plugin not found: ${only_id}"
+      return 2
+    fi
+  fi
 
   init_log_dir "verify" "latest-verify"
   install -d -m 0700 "${RUN_DIR}/details"
@@ -184,18 +207,18 @@ cmd_verify() {
     return 2
   fi
 
-  # Built-in cross-cutting host posture check (when not filtered to a single plugin)
+  # Built-in cross-cutting host posture check (required criticality; F-07/P2-5)
   if [[ -z "$only_id" ]]; then
     local posture_out p_st p_sum
     posture_out="$(run_system_posture_check "${RUN_DIR}/details/system_posture.txt")"
     IFS=$'\t' read -r p_st p_sum <<< "$posture_out"
-    printf '%s\t%s\t%s\t%s\t%s\n' "system_posture" "optional" "$p_st" "$p_sum" "details/system_posture.txt" >> "$checks_tsv"
-    if [[ "$p_st" == "PASS" ]]; then
-      opt_pass=$((opt_pass + 1))
-    else
-      opt_deg=$((opt_deg + 1))
-    fi
-    human_opt_rows+=("$(printf '  %-24s %-11s %s' "system_posture" "$p_st" "$p_sum")")
+    printf '%s\t%s\t%s\t%s\t%s\n' "system_posture" "required" "$p_st" "$p_sum" "details/system_posture.txt" >> "$checks_tsv"
+    case "$p_st" in
+      PASS)     req_pass=$((req_pass + 1)) ;;
+      DEGRADED) req_deg=$((req_deg + 1)) ;;
+      *)        req_fail=$((req_fail + 1)) ;;
+    esac
+    human_req_rows+=("$(printf '  %-24s %-11s %s' "system_posture" "$p_st" "$p_sum")")
   fi
 
   local overall="PASS"
@@ -253,8 +276,8 @@ cmd_verify() {
     printf '[OPTIONAL]\n'
     printf '%s\n' "${human_opt_rows[@]}"
   fi
-  printf 'OVERALL: %s (req: %d pass / %d fail / %d degraded / %d not_applied; opt: %d pass / %d fail / %d degraded)\n' \
-    "$overall" "$req_pass" "$req_fail" "$req_deg" "$req_na" "$opt_pass" "$opt_fail" "$opt_deg"
+  printf 'OVERALL: %s (req: %d pass / %d fail / %d degraded / %d not_applied; opt: %d pass / %d fail / %d degraded / %d not_applied)\n' \
+    "$overall" "$req_pass" "$req_fail" "$req_deg" "$req_na" "$opt_pass" "$opt_fail" "$opt_deg" "$opt_na"
   printf 'AGENT_EVIDENCE_DIR: %s\n' "$RUN_DIR"
 
   return "$exit_rc"

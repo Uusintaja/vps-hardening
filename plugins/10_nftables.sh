@@ -68,7 +68,12 @@ cmd_apply() {
     done
   fi
 
-  cat <<'EOF' > /etc/nftables.rollback.conf
+  local tmp_rb tmp_conf
+  tmp_rb="$(umask 077; mktemp "/run/vps-harden-nft-rb.$$.XXXXXX")"
+  tmp_conf="$(umask 077; mktemp "/run/vps-harden-nft-conf.$$.XXXXXX")"
+  trap 'rm -f "${tmp_rb:-}" "${tmp_conf:-}"' EXIT
+
+  cat <<'EOF' > "$tmp_rb"
 #!/usr/sbin/nft -f
 
 table inet host_fw
@@ -100,7 +105,7 @@ table inet host_fw {
 }
 EOF
 
-  cat <<EOF > /etc/nftables.conf
+  cat <<EOF > "$tmp_conf"
 #!/usr/sbin/nft -f
 
 # Rebuild only table inet host_fw; NEVER call flush ruleset (preserves Docker tables)
@@ -161,8 +166,11 @@ ${ssh_allow_rules}        tcp dport 22 ct state new update @ssh_ratelimit_v4 { i
 }
 EOF
 
-  nft -c -f /etc/nftables.rollback.conf
-  nft -c -f /etc/nftables.conf
+  nft -c -f "$tmp_rb"
+  nft -c -f "$tmp_conf"
+  install -o root -g root -m 0600 "$tmp_rb" /etc/nftables.rollback.conf
+  install -o root -g root -m 0600 "$tmp_conf" /etc/nftables.conf
+  rm -f "$tmp_rb" "$tmp_conf"
 
   # Arm 5-minute rollback timer BEFORE loading ruleset
   systemctl stop nft-rollback.timer 2>/dev/null || true
@@ -208,8 +216,10 @@ EOF
     cp -a /etc/nftables.conf /etc/nftables.rollback.conf
     ok "nftables persisted and rollback anchor updated"
   else
+    /usr/sbin/nft -f /etc/nftables.rollback.conf 2>/dev/null || true
+    systemctl stop nft-rollback.timer 2>/dev/null || true
     cp -a /etc/nftables.rollback.conf /etc/nftables.conf 2>/dev/null || true
-    err "Gate 3 not confirmed; synced /etc/nftables.conf to rollback anchor (5m rollback timer remains active)."
+    err "Gate 3 not confirmed; immediately rolled back live nftables ruleset and disarmed rollback timer."
     exit 1
   fi
 }
@@ -230,8 +240,16 @@ cmd_verify() {
     fi
     if [[ -z "$table_out" ]]; then
       status="FAIL"; notes+=("table-not-loaded")
-    elif ! grep -q 'policy drop' <<< "$input_chain"; then
-      status="FAIL"; notes+=("input-policy!=drop")
+    else
+      if ! grep -q 'policy drop' <<< "$input_chain"; then
+        status="FAIL"; notes+=("input-policy!=drop")
+      fi
+      if ! grep -q 'ssh_ratelimit_v4' <<< "$table_out" || ! grep -q 'ssh_ratelimit_v6' <<< "$table_out"; then
+        status="FAIL"; notes+=("missing:ssh-ratelimit-sets")
+      fi
+      if ! grep -q '169.254.169.254' <<< "$table_out" || ! grep -q 'tcp dport 25 reject' <<< "$table_out"; then
+        status="FAIL"; notes+=("missing:egress-metadata-or-smtp-reject")
+      fi
     fi
     # Strip comments before checking for forbidden 'flush ruleset' directive (F-01)
     if sed 's/#.*//' /etc/nftables.conf 2>/dev/null | grep -Eq '(^|[[:space:]])flush[[:space:]]+ruleset([[:space:]]|$)'; then
@@ -248,7 +266,7 @@ cmd_verify() {
   write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
   {
     printf 'NFTABLES_SERVICE=%s\n' "$(svc_state nftables.service)"
-    printf '%s\n' "$table_out" | sed -n '1,40p'
+    printf '%s\n' "$table_out"
   } >> "$detail_file"
 
   case "$status" in

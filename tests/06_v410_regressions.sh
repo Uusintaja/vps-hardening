@@ -157,6 +157,8 @@ HARDEN_DOT_UPSTREAMS="not-a-valid-upstream" "${ROOT_DIR}/plugins/20_unbound_dot.
 rc_dot=$?
 set -e
 if [[ $rc_dot -ne 0 ]] && grep -q 'Invalid HARDEN_DOT_UPSTREAMS' "${TMP}/dot_inv.out" \
+   && ! grep -q 'Configuring Unbound DoT' "${TMP}/dot_inv.out" \
+   && ! grep -q 'Rolling back' "${TMP}/dot_inv.out" \
    && grep -q 'so-sndbuf: 0' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
    && grep -q 'nohook resolv.conf' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
    && grep -q 'dnq_localhost="no"' "${ROOT_DIR}/plugins/20_unbound_dot.sh"; then
@@ -325,10 +327,14 @@ mkdir -p "$MBIN"
 cat > "${MBIN}/ssh-audit" << 'EOF'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "--version" ]]; then
-  printf '\033[0;36mssh-audit v3.3.0\033[0m\r\n'
+  printf '\033[0;36m# ssh-audit v3.3.0, https://github.com/jtesta/ssh-audit\033[0m\r\n'
   exit 0
 fi
 printf 'mock ssh-audit ok\n'
+exit 0
+EOF
+cat > "${MBIN}/aa-status" << 'EOF'
+#!/usr/bin/env bash
 exit 0
 EOF
 cat > "${MBIN}/debsums" << 'EOF'
@@ -351,7 +357,7 @@ fi
 printf 'Name: example.com\nAddress: 93.184.216.34\n'
 exit 0
 EOF
-chmod 0755 "${MBIN}/ssh-audit" "${MBIN}/debsums" "${MBIN}/systemctl" "${MBIN}/docker"
+chmod 0755 "${MBIN}/ssh-audit" "${MBIN}/aa-status" "${MBIN}/debsums" "${MBIN}/systemctl" "${MBIN}/docker"
 
 # 15a. PASS scenario
 P_PASS="${TMP}/p_bpass"
@@ -379,7 +385,7 @@ if [[ "$rc_bpass" -eq 0 && -f "$bpass_tar" && -d "${L_PASS}/latest-verify" ]] \
    && grep -q '^DEEP_AUDIT_OVERALL=PASS$' "${TMP}/bpass.out" \
    && grep -q '^VERIFY_STRICT_RC=0$' "${deep_pass}/summary.env" \
    && [[ -s "${deep_pass}/00_verify_strict.txt" ]] \
-   && grep -qx 'SSH_AUDIT_VERSION=ssh-audit v3.3.0' "${deep_pass}/01_ssh_audit.txt" \
+   && grep -qx 'SSH_AUDIT_VERSION=ssh-audit v3.3.0, https://github.com/jtesta/ssh-audit' "${deep_pass}/01_ssh_audit.txt" \
    && ! grep -qx 'unknown' "${deep_pass}/01_ssh_audit.txt" \
    && ! LC_ALL=C grep -q '[^[:print:][:space:]]' "${deep_pass}/01_ssh_audit.txt"; then
   pass "v4.3.1 P1-2/P2-1 full bundle PASS (rc=0, verify-* created, 00_verify_strict.txt, pure-ASCII ssh-audit)"
@@ -458,6 +464,96 @@ if grep -q 'sourcestats' "${ROOT_DIR}/plugins/20_chrony_nts.sh" \
   pass "v4.3.1 P2-2/P2-3/P2-5 chrony quality gate, unbound DoT evidence, webhook HTTP status + y/n receipt check"
 else
   fail "v4.3.1 P2-2/P2-3/P2-5 plugin guards missing"
+fi
+
+# 17. v4.3.2 F-01: bundle --out <existing_dir> must NEVER chmod existing directory (e.g. 1777/0755 -> 0700)
+EXISTING_OUT="${TMP}/existing_out_dir"
+mkdir -p "$EXISTING_OUT"
+chmod 1777 "$EXISTING_OUT"
+perm_before="$(stat -c '%a' "$EXISTING_OUT")"
+set +e
+HARDEN_LOG_BASE="${TMP}/bundle_log" HARDEN_ALLOW_NONROOT=1 \
+  "${ROOT_DIR}/harden.sh" bundle --skip-deep --out "$EXISTING_OUT" >"${TMP}/b_out_perm.out" 2>&1
+rc_bperm=$?
+set -e
+perm_after="$(stat -c '%a' "$EXISTING_OUT")"
+if [[ "$rc_bperm" -eq 0 && "$perm_before" == "$perm_after" && "$perm_after" == "1777" ]]; then
+  pass "v4.3.2 F-01 bundle --out preserves existing directory permissions (1777 unchanged)"
+else
+  fail "v4.3.2 F-01 bundle --out altered directory mode: rc=${rc_bperm} before=${perm_before} after=${perm_after}"
+fi
+
+# 18. v4.3.2 F-02: verify_single_gpg_key rejects multi-key (bundled) keyring and accepts single valid key
+MOCK_GPG="${TMP}/mock_gpg_bin"
+mkdir -p "$MOCK_GPG"
+cat > "${MOCK_GPG}/gpg" << 'EOF'
+#!/usr/bin/env bash
+cat "${@: -1}"
+EOF
+chmod 0755 "${MOCK_GPG}/gpg"
+cat > "${TMP}/single.colons" << 'EOF'
+pub:-:4096:1:7EA0A9C3F273FCD8:1487785772:::u:::scESC::::::23::0:
+fpr:::::::::9DC858229FC7DD38854AE2D88D81803C0EBFCD88:
+EOF
+cat > "${TMP}/bundled.colons" << 'EOF'
+pub:-:4096:1:7EA0A9C3F273FCD8:1487785772:::u:::scESC::::::23::0:
+fpr:::::::::9DC858229FC7DD38854AE2D88D81803C0EBFCD88:
+pub:-:256:22:DEADBEEF12345678:1700000000:::u:::scESC::::::23::0:
+fpr:::::::::002391D82EC9635F360F957B39522D37DBE4E6B6:
+EOF
+set +e
+PATH="${MOCK_GPG}:$PATH" bash -c '
+  source "'"${ROOT_DIR}/lib/common.sh"'"
+  eval "$(awk "/^verify_single_gpg_key\(\)/,/^}/" "'"${ROOT_DIR}/plugins/30_docker_engine.sh"'")"
+  verify_single_gpg_key "'"${TMP}/single.colons"'" "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+' >/dev/null 2>&1
+rc_gpg_ok=$?
+PATH="${MOCK_GPG}:$PATH" bash -c '
+  source "'"${ROOT_DIR}/lib/common.sh"'"
+  eval "$(awk "/^verify_single_gpg_key\(\)/,/^}/" "'"${ROOT_DIR}/plugins/30_docker_engine.sh"'")"
+  verify_single_gpg_key "'"${TMP}/bundled.colons"'" "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+' >/dev/null 2>&1
+rc_gpg_bad=$?
+set -e
+if [[ "$rc_gpg_ok" -eq 0 && "$rc_gpg_bad" -ne 0 ]]; then
+  pass "v4.3.2 F-02 verify_single_gpg_key accepts single valid key and rejects multi-key bundle"
+else
+  fail "v4.3.2 F-02 GPG check failed: ok=${rc_gpg_ok} bad=${rc_gpg_bad}"
+fi
+
+# 19. v4.3.2 F-03/F-11/F-12/P2-7/P2-8: netcheck invalid DoT rejected, non-root verify fail-closed,
+#     invalid --only does not clobber latest-verify/latest-apply, webhook 2xx & KSPP 36-key guards
+set +e
+HARDEN_DOT_UPSTREAMS="9.9.9.9#dns.quad9.net" "${ROOT_DIR}/harden.sh" netcheck >"${TMP}/nc_inv.out" 2>&1
+rc_nc_inv=$?
+set -e
+# Test F-12: latest-verify preserved when verify --only bogus fails
+LV_BEFORE="$(readlink -f "${TMP}/log_strict_det/latest-verify")"
+set +e
+HARDEN_PLUGIN_DIR="${TMP}/p_strict_det" HARDEN_LOG_BASE="${TMP}/log_strict_det" HARDEN_ALLOW_NONROOT=1 \
+  "${ROOT_DIR}/harden.sh" verify --only nonexistent_plugin >/dev/null 2>&1
+rc_v_inv=$?
+set -e
+LV_AFTER="$(readlink -f "${TMP}/log_strict_det/latest-verify")"
+# Test F-11: non-root verify without HARDEN_ALLOW_NONROOT fails closed
+rc_v_nonroot=1
+if (( EUID != 0 )); then
+  set +e
+  HARDEN_LOG_BASE="${TMP}/log_strict_det" "${ROOT_DIR}/harden.sh" verify >/dev/null 2>&1
+  rc_v_nonroot=$?
+  set -e
+fi
+kspp_cnt="$(grep -cE '^[[:space:]]+"[a-z0-9_.]+=[a-z0-9]+"$' "${ROOT_DIR}/plugins/20_kspp_sysctl.sh" || echo 0)"
+if [[ "$rc_nc_inv" -eq 2 && "$rc_v_inv" -eq 2 && "$LV_BEFORE" == "$LV_AFTER" && "$rc_v_nonroot" -eq 1 ]] \
+   && (( kspp_cnt == 36 )) \
+   && grep -q '::1/128' "${ROOT_DIR}/plugins/02_openssh_pq.sh" \
+   && grep -q 'passwd -S' "${ROOT_DIR}/plugins/01_admin_sudo.sh" \
+   && grep -q 'live-apparmor-not-active' "${ROOT_DIR}/plugins/30_docker_engine.sh" \
+   && grep -q 'mmin +2880' "${ROOT_DIR}/plugins/30_unattended_upgrades.sh" \
+   && grep -q '2\[0-9\]\[0-9\]' "${ROOT_DIR}/plugins/40_alert_webhook.sh"; then
+  pass "v4.3.2 F-03/F-11/F-12/P2-7/P2-8 netcheck strict DoT, non-root verify gate, --only symlink safety, 36 KSPP keys"
+else
+  fail "v4.3.2 regression guard failed: nc_inv=${rc_nc_inv} v_inv=${rc_v_inv} lv_same=$([[ "$LV_BEFORE" == "$LV_AFTER" ]] && echo 1 || echo 0) nonroot=${rc_v_nonroot} kspp=${kspp_cnt}"
 fi
 
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

@@ -98,10 +98,10 @@ else
 fi
 
 if [[ ! -e "${ROOT_DIR}/plugins/40_restic_backup.sh" && ! -e "${ROOT_DIR}/04_nas_backup_ops.sh" ]] \
-   && ! grep -q 'probe_restic_repo' "${ROOT_DIR}/lib/common.sh"; then
-  pass "backup decoupling hygiene verified (40_restic_backup, 04_nas_backup_ops, probe_restic_repo removed)"
+   && ! grep -RqiE '(restic|rclone)' "${ROOT_DIR}/plugins" "${ROOT_DIR}/lib" "${ROOT_DIR}/commands" "${ROOT_DIR}/harden.sh"; then
+  pass "backup decoupling hygiene verified (zero restic/rclone references across runtime scripts)"
 else
-  fail "stale restic backup artifacts still present"
+  fail "stale restic/rclone references still present in runtime scripts"
 fi
 
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

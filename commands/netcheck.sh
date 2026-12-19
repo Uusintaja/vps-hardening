@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/netcheck.sh (v4.3.1) - Read-only network/proxy/DoT/NTS preflight
+# commands/netcheck.sh (v4.3.2) - Read-only network/proxy/DoT/NTS preflight
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 
@@ -62,18 +62,20 @@ cmd_netcheck() {
     fi
   fi
 
-  # 2. DoT TCP/853 reachability (respects HARDEN_DOT_UPSTREAMS)
-  local upstreams_csv="${HARDEN_DOT_UPSTREAMS:-9.9.9.9@853#dns.quad9.net,1.1.1.1@853#cloudflare-dns.com}"
+  # 2. DoT TCP/853 reachability (strictly shares resolve_dot_upstreams with 20_unbound_dot; F-03)
+  local upstreams_nl=""
+  if ! upstreams_nl="$(resolve_dot_upstreams)"; then
+    return 2
+  fi
+  local -a dot_arr=()
+  mapfile -t dot_arr <<< "$upstreams_nl"
   local entry hostport host port
-  IFS=',' read -r -a dot_arr <<< "$upstreams_csv"
   for entry in "${dot_arr[@]}"; do
-    entry="${entry//[[:space:]]/}"
     [[ -z "$entry" ]] && continue
     dot_total=$((dot_total + 1))
     hostport="${entry%%#*}"
     host="${hostport%%@*}"
     port="${hostport#*@}"
-    [[ "$port" == "$hostport" || -z "$port" ]] && port="853"
     if safe_timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null; then
       ok "DoT TCP/${port} reachable (${entry})"
       dot_ok=$((dot_ok + 1))

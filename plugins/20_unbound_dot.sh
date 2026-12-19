@@ -14,13 +14,6 @@ PLUGIN_BATCH="20"
 PLUGIN_CRITICALITY="required"
 PLUGIN_DESCRIPTION="Local Unbound DoT + DNSSEC resolver with immutable /etc/resolv.conf and rollback"
 
-DEFAULT_DOT_UPSTREAMS=(
-  "9.9.9.9@853#dns.quad9.net"
-  "149.112.112.112@853#dns.quad9.net"
-  "1.1.1.1@853#cloudflare-dns.com"
-  "1.0.0.1@853#cloudflare-dns.com"
-)
-
 # Script-scope state variables for EXIT trap safety under set -u (F-03)
 RESOLV_BAK="/run/vps-harden-resolv.$$.bak"
 UNBOUND_BAK="/run/vps-harden-unbound.$$.bak"
@@ -87,30 +80,6 @@ cleanup_dns() {
   return "$rc"
 }
 
-resolve_dot_upstreams() {
-  local -a out=()
-  if [[ -n "${HARDEN_DOT_UPSTREAMS:-}" ]]; then
-    local entry
-    IFS=',' read -r -a raw_arr <<< "$HARDEN_DOT_UPSTREAMS"
-    for entry in "${raw_arr[@]}"; do
-      entry="${entry//[[:space:]]/}"
-      [[ -z "$entry" ]] && continue
-      if [[ ! "$entry" =~ ^[0-9a-fA-F:.]+@[0-9]+#[A-Za-z0-9.-]+$ ]]; then
-        err "Invalid HARDEN_DOT_UPSTREAMS entry '${entry}' (expected ip@port#sni)."
-        exit 1
-      fi
-      out+=("$entry")
-    done
-    if (( ${#out[@]} == 0 )); then
-      err "HARDEN_DOT_UPSTREAMS was set but contained no valid entries."
-      exit 1
-    fi
-  else
-    out=("${DEFAULT_DOT_UPSTREAMS[@]}")
-  fi
-  printf '%s\n' "${out[@]}"
-}
-
 emit_unbound_diag() {
   local probe_label="${1:-}"
   local probe_rc="${2:-}"
@@ -135,7 +104,9 @@ emit_unbound_diag() {
 
 cmd_apply() {
   local -a dot_upstreams=()
-  mapfile -t dot_upstreams < <(resolve_dot_upstreams)
+  local upstreams_nl=""
+  upstreams_nl="$(resolve_dot_upstreams)"
+  mapfile -t dot_upstreams <<< "$upstreams_nl"
 
   # Automatically allow loopback upstream queries ONLY when HARDEN_DOT_UPSTREAMS
   # explicitly targets 127.x or ::1 (e.g. local test DoT relay; R-03).
@@ -235,6 +206,9 @@ Restart=on-failure
 EOF
 
   UNBOUND_START_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  if [[ -x /usr/libexec/unbound-helper ]]; then
+    /usr/libexec/unbound-helper root_trust_anchor_update 2>/dev/null || true
+  fi
   unbound-checkconf
   systemctl daemon-reload
   systemctl enable --now unbound

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # plugins/30_unattended_upgrades.sh - Batch 30 | required
-# Unattended security upgrades, mandatory off-peak auto-reboot with Restic
-# collision guard, fast 30s stop timeout, APT health hook, and journald limits.
+# Unattended security upgrades, mandatory off-peak auto-reboot with pre-reboot
+# notice timer, fast 30s stop timeout, APT health hook, and journald limits.
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -72,40 +72,29 @@ EOF
 DefaultTimeoutStopSec=30s
 EOF
 
-  # Reboot guard: runs 5m before reboot window to defer if Restic backup is active
-  # and emit a best-effort pre-reboot webhook notice.
+  # Reboot notice guard: runs 5m before reboot window to emit a best-effort
+  # pre-reboot webhook warning (backup decoupling: zero backup unit coupling; P2-1).
   cat <<'EOF' > /usr/local/sbin/harden-reboot-guard.sh
 #!/usr/bin/env bash
 set -euo pipefail
 
 [[ -f /var/run/reboot-required ]] || exit 0
 
-notify_if_present() {
-  if [[ -x /usr/local/sbin/vps-notify.sh ]]; then
-    /usr/local/sbin/vps-notify.sh "$1" "$2" || true
+if [[ -x /usr/local/sbin/vps-notify.sh ]]; then
+  PKGS="unknown"
+  if [[ -r /var/run/reboot-required.pkgs ]]; then
+    PKGS="$(tr '\n' ' ' < /var/run/reboot-required.pkgs | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//' | cut -c1-200)"
+    PKGS="${PKGS:-unknown}"
   fi
-}
-
-PKGS="unknown"
-if [[ -r /var/run/reboot-required.pkgs ]]; then
-  PKGS="$(tr '\n' ' ' < /var/run/reboot-required.pkgs | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//' | cut -c1-200)"
-  PKGS="${PKGS:-unknown}"
+  /usr/local/sbin/vps-notify.sh "Scheduled Reboot Pending on $(hostname)" "Unattended reboot window approaching (pkgs: ${PKGS})." >/dev/null 2>&1 || true
 fi
-
-if systemctl is-active --quiet restic-backup.service 2>/dev/null || systemctl is-active --quiet restic-check.service 2>/dev/null; then
-  /usr/sbin/shutdown -c >/dev/null 2>&1 || true
-  notify_if_present "Reboot Deferred on $(hostname)" "Active Restic job detected; cancelled pending reboot (pkgs: ${PKGS})."
-  exit 0
-fi
-
-notify_if_present "Scheduled Reboot Pending on $(hostname)" "Unattended reboot window approaching (pkgs: ${PKGS})."
 exit 0
 EOF
   chmod 0700 /usr/local/sbin/harden-reboot-guard.sh
 
   cat <<'EOF' > /etc/systemd/system/harden-reboot-guard.service
 [Unit]
-Description=Pre-reboot Restic collision guard and webhook notifier
+Description=Pre-reboot off-peak webhook notifier
 After=network-online.target
 [Service]
 Type=oneshot
@@ -128,23 +117,21 @@ set -euo pipefail
 STAMP="/var/lib/apt/periodic/unattended-upgrades-stamp"
 LOG="/var/log/unattended-upgrades/unattended-upgrades.log"
 
-notify_if_present() {
-  if [[ -x /usr/local/sbin/vps-notify.sh ]]; then
-    /usr/local/sbin/vps-notify.sh "$1" "$2" || true
-  fi
-}
-
-if [[ ! -f "$STAMP" ]] || [[ -n "$(find "$STAMP" -mtime +2)" ]]; then
-  notify_if_present "APT Upgrade Stale on $(hostname)" "No successful unattended-upgrade in >48h."
+# Exit non-zero on failure so systemd OnFailure=notify-failure@%n.service sends
+# a single consolidated webhook alert (prevents duplicate notifications; F-13).
+if [[ ! -f "$STAMP" ]] || [[ -n "$(find "$STAMP" -mmin +2880)" ]]; then
+  echo "ERROR: No successful unattended-upgrade in >48h (stamp=${STAMP})." >&2
   exit 1
 fi
 
-TODAY="$(date -u +%Y-%m-%d)"
-YESTERDAY="$(date -u -d 'yesterday' +%Y-%m-%d)"
-if [[ -f "$LOG" ]] && grep -E "^(${TODAY}|${YESTERDAY}).* ERROR " "$LOG" >/dev/null; then
-  ERR_LINE="$(grep -E "^(${TODAY}|${YESTERDAY}).* ERROR " "$LOG" | tail -n 1)"
-  notify_if_present "APT Upgrade Error on $(hostname)" "$ERR_LINE"
-  exit 1
+# Inspect only the most recent unattended-upgrade run to avoid replaying yesterday's resolved errors
+if [[ -f "$LOG" ]]; then
+  LAST_RUN="$(awk '/Starting unattended upgrades script/{buf=""} {buf=buf $0 ORS} END{printf "%s", buf}' "$LOG")"
+  if grep -q ' ERROR ' <<< "$LAST_RUN"; then
+    ERR_LINE="$(grep ' ERROR ' <<< "$LAST_RUN" | tail -n 1)"
+    echo "ERROR: Unattended-upgrade reported error in latest run: ${ERR_LINE}" >&2
+    exit 1
+  fi
 fi
 EOF
   chmod 0700 /usr/local/sbin/check-apt-upgrade.sh

@@ -136,7 +136,7 @@ UsePAM yes
 
 # 2. Attack Surface Reduction
 AllowTcpForwarding local
-PermitOpen 127.0.0.1:*
+PermitOpen 127.0.0.1:* [::1]:*
 PermitListen none
 AllowAgentForwarding no
 X11Forwarding no
@@ -162,7 +162,7 @@ CASignatureAlgorithms sk-ssh-ed25519@openssh.com,ssh-ed25519,rsa-sha2-512,rsa-sh
 # 4. Pre-auth PerSourcePenalties (exempt loopback for local tunnels)
 PerSourcePenalties authfail:10s noauth:2s grace-exceeded:30s min:15s max:5m overflow:permissive
 PerSourceNetBlockSize 32:64
-PerSourcePenaltyExemptList 127.0.0.0/8
+PerSourcePenaltyExemptList 127.0.0.0/8,::1/128
 EOF
   chmod 0644 /etc/ssh/sshd_config.d/00-hardening.conf
   chown root:root /etc/ssh/sshd_config.d/00-hardening.conf
@@ -181,6 +181,16 @@ EOF
   if tty_confirm "[GATE 2] Confirm new SSH login + sudo succeeded? (Y cancels rollback; N/timeout triggers rollback)" 480; then
     systemctl stop ssh-rollback.timer 2>/dev/null || true
     rm -rf "$ssh_backup_dir"
+    # Safely remove residual /root/.ssh/authorized_keys AFTER admin SSH + sudo is confirmed (F-04)
+    if [[ -e /root/.ssh/authorized_keys ]]; then
+      local first_admin="${allow_users%% *}"
+      local admin_home=""
+      admin_home="$(getent passwd "$first_admin" 2>/dev/null | cut -d: -f6 || true)"
+      if [[ -n "$admin_home" && -s "${admin_home}/.ssh/authorized_keys" ]]; then
+        rm -f /root/.ssh/authorized_keys
+        ok "Removed residual /root/.ssh/authorized_keys after Gate 2 confirmation"
+      fi
+    fi
     ok "SSH PQ hardening finalized and rollback timer disarmed"
   else
     err "Gate 2 not confirmed; executing immediate SSH rollback."
@@ -227,8 +237,9 @@ cmd_verify() {
     if ! grep -qi '^persourcenetblocksize 32:64$' <<< "$sshd_out"; then
       status="FAIL"; notes+=("persourcenetblocksize!=32:64")
     fi
-    if ! grep -qi '^persourcepenaltyexemptlist .*127\.0\.0\.0/8' <<< "$sshd_out"; then
-      status="FAIL"; notes+=("persourcepenaltyexemptlist-missing")
+    if ! grep -qi '^persourcepenaltyexemptlist .*127\.0\.0\.0/8' <<< "$sshd_out" \
+       || ! grep -qi '^persourcepenaltyexemptlist .*::1/128' <<< "$sshd_out"; then
+      status="FAIL"; notes+=("persourcepenaltyexemptlist-incomplete")
     fi
     if ! grep -qi '^authenticationmethods publickey$' <<< "$sshd_out"; then
       status="FAIL"; notes+=("authenticationmethods!=publickey")

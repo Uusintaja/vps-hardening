@@ -37,9 +37,9 @@ cmd_apply() {
     ipv6_nts_ok=0
   else
     local netnod_v6=""
-    netnod_v6="$(dig +short AAAA nts.netnod.se +time=4 2>/dev/null | sed -n '1p' || true)"
+    netnod_v6="$(dig +short AAAA nts.netnod.se +time=4 2>/dev/null | awk '/^[0-9a-fA-F:]+$/ && /:/ {print; exit}' || true)"
     if [[ -n "$netnod_v6" ]]; then
-      if ! safe_timeout 4 bash -c "exec 3<>/dev/tcp/${netnod_v6}/4460" 2>/dev/null; then
+      if ! safe_timeout 4 bash -c 'exec 3<>"/dev/tcp/$1/4460"' _ "$netnod_v6" 2>/dev/null; then
         ipv6_nts_ok=0
       fi
     fi
@@ -49,7 +49,7 @@ cmd_apply() {
     warn "IPv6 outbound NTS-KE (4460/TCP) unreachable; enabling chronyd -4 (IPv4-only)."
     if [[ -f /etc/default/chrony ]]; then
       if grep -q '^DAEMON_OPTS=' /etc/default/chrony; then
-        grep -q -- '-4' /etc/default/chrony || sed -i 's/^DAEMON_OPTS="\(.*\)"/DAEMON_OPTS="\1 -4"/' /etc/default/chrony
+        grep -Eq '^DAEMON_OPTS=.*(^|[[:space:]"'"'"'])-4([[:space:]"'"'"']|$)' /etc/default/chrony || sed -i 's/^DAEMON_OPTS="\(.*\)"/DAEMON_OPTS="\1 -4"/' /etc/default/chrony
       else
         echo 'DAEMON_OPTS="-F 1 -4"' >> /etc/default/chrony
       fi

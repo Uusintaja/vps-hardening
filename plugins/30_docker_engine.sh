@@ -23,6 +23,27 @@ PLUGIN_DESCRIPTION=${PLUGIN_DESCRIPTION}
 EOF
 }
 
+verify_single_gpg_key() {
+  local key_file="$1"
+  local expected_fpr="$2"
+  local colons pub_cnt primary_fpr
+  colons="$(gpg --show-keys --with-colons "$key_file" 2>/dev/null || true)"
+  pub_cnt="$(awk -F: '$1 == "pub" {c++} END {print c+0}' <<< "$colons")"
+  if [[ "$pub_cnt" -ne 1 ]]; then
+    err "Docker GPG keyring must contain exactly 1 primary public key (found ${pub_cnt})."
+    return 1
+  fi
+  primary_fpr="$(awk -F: '
+    $1 == "pub" { in_pub=1; next }
+    in_pub && $1 == "fpr" { print $10; exit }
+  ' <<< "$colons")"
+  if [[ "$primary_fpr" != "$expected_fpr" ]]; then
+    err "Docker GPG fingerprint mismatch! expected=${expected_fpr} actual=${primary_fpr:-none}"
+    return 1
+  fi
+  return 0
+}
+
 cmd_apply() {
   # Fail-closed disk space precheck for / (>=1536 MiB) and /var (>=1024 MiB)
   local root_mb var_mb
@@ -38,19 +59,21 @@ cmd_apply() {
   fi
 
   install -m 0755 -d /etc/apt/keyrings
+  local tmp_gpg=""
+  tmp_gpg="$(umask 077; mktemp "/run/vps-harden-docker-gpg.$$.XXXXXX")"
+  trap 'rm -f "${tmp_gpg:-}"' EXIT
+
   # Retry all transient TLS/connection-reset errors (curl: 35) cleanly (F-14)
   safe_timeout 60 curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 10 --max-time 30 \
-    https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
-  chmod a+r /etc/apt/keyrings/docker.asc
+    https://download.docker.com/linux/debian/gpg -o "$tmp_gpg"
 
   local expected_fpr="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
-  local actual_fpr
-  actual_fpr="$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc | awk -F: '/^fpr:/ {print $10; exit}')"
-  if [[ "$actual_fpr" != "$expected_fpr" ]]; then
-    err "Docker GPG fingerprint mismatch! expected=${expected_fpr} actual=${actual_fpr}"
+  if ! verify_single_gpg_key "$tmp_gpg" "$expected_fpr"; then
     exit 1
   fi
-  ok "Docker GPG fingerprint verified"
+  install -o root -g root -m 0644 "$tmp_gpg" /etc/apt/keyrings/docker.asc
+  rm -f "$tmp_gpg"
+  ok "Docker GPG single-key fingerprint verified and installed atomically"
 
   # shellcheck disable=SC1091
   source /etc/os-release
@@ -148,6 +171,9 @@ cmd_verify() {
       if ! grep -q 'userns' <<< "$dsec"; then
         status="FAIL"; notes+=("live-userns-not-active")
       fi
+      if ! grep -q 'apparmor' <<< "$dsec"; then
+        status="FAIL"; notes+=("live-apparmor-not-active")
+      fi
       if ! dpkg --compare-versions "$dver" ge "29.3.1" 2>/dev/null; then
         status="FAIL"; notes+=("docker-ver<29.3.1:${dver}")
       elif [[ -f /etc/apt/preferences.d/docker-major-pin && ! "$dver" =~ ^29\. ]]; then
@@ -164,14 +190,16 @@ cmd_verify() {
         status="FAIL"; notes+=("${d}:${perm}!=750")
       fi
     done
-    # Ensure admin user is NOT in docker group (prevents passwordless root bypass)
-    local check_user="${SUDO_USER:-}"
-    if [[ -z "$check_user" && -r /var/lib/vps-hardening/admin_user ]]; then
-      check_user="$(cat /var/lib/vps-hardening/admin_user)"
-    fi
-    if [[ -n "$check_user" && "$check_user" != "root" ]] && id "$check_user" >/dev/null 2>&1; then
-      if id -nG "$check_user" | tr ' ' '\n' | grep -qx 'docker'; then
-        status="FAIL"; notes+=("admin-in-docker-group:${check_user}")
+    # Ensure NO non-root user is in the docker group (prevents passwordless root bypass; F-14)
+    if getent group docker >/dev/null 2>&1; then
+      local dm
+      local -a docker_members=()
+      while IFS= read -r dm; do
+        [[ -z "$dm" || "$dm" == "root" ]] && continue
+        docker_members+=("$dm")
+      done < <(getent group docker 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n')
+      if (( ${#docker_members[@]} > 0 )); then
+        status="FAIL"; notes+=("non-root-in-docker-group:${docker_members[*]}")
       fi
     fi
   fi

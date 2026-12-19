@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/apply.sh (v4.3.1) - Batch-ordered plugin execution engine with flock, state, and signal traps
+# commands/apply.sh (v4.3.2) - Batch-ordered plugin execution engine with flock, state, and signal traps
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 
@@ -143,6 +143,21 @@ cmd_apply() {
     return 0
   fi
 
+  # Pre-validate filter matches BEFORE locking or touching latest-apply (F-12)
+  TOTAL_PLUGINS=0
+  TOTAL_PLANNED=0
+  while IFS=$'\t' read -r _b _f _fp _pid _c _d; do
+    [[ -z "$_pid" ]] && continue
+    TOTAL_PLUGINS=$((TOTAL_PLUGINS + 1))
+    [[ -n "$filter_batch" && "$_b" != "$filter_batch" ]] && continue
+    [[ -n "$only_id" && "$_pid" != "$only_id" ]] && continue
+    TOTAL_PLANNED=$((TOTAL_PLANNED + 1))
+  done <<< "$plugins_tsv"
+  if [[ "$TOTAL_PLANNED" -eq 0 ]]; then
+    err "No plugins matched the requested filter."
+    return 2
+  fi
+
   # Acquire exclusive lock BEFORE creating log dir or touching latest-apply
   install -d -m 0755 "$(dirname "$LOCK_FILE")" 2>/dev/null || true
   exec 9>"$LOCK_FILE"
@@ -159,16 +174,6 @@ cmd_apply() {
   init_log_dir "apply" "latest-apply"
   install -d -m 0700 "${RUN_DIR}/plugins"
   [[ -d "$STATE_DIR" ]] || install -d -m 0700 "$STATE_DIR"
-
-  TOTAL_PLUGINS=0
-  TOTAL_PLANNED=0
-  while IFS=$'\t' read -r _b _f _fp _pid _c _d; do
-    [[ -z "$_pid" ]] && continue
-    TOTAL_PLUGINS=$((TOTAL_PLUGINS + 1))
-    [[ -n "$filter_batch" && "$_b" != "$filter_batch" ]] && continue
-    [[ -n "$only_id" && "$_pid" != "$only_id" ]] && continue
-    TOTAL_PLANNED=$((TOTAL_PLANNED + 1))
-  done <<< "$plugins_tsv"
 
   local matched=0
   local batch00_ran=0

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/status.sh (v4.3.1) - Show saved plugin states and latest run summaries (lockless, zero writes)
+# commands/status.sh (v4.3.2) - Show saved plugin states and latest run summaries (lockless, zero writes)
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 

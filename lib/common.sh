@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.3.1)
+# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.3.2)
 # ==============================================================================
 
 # Guard against double-sourcing
 [[ -n "${_VPS_HARDEN_COMMON_LOADED:-}" ]] && return 0
 _VPS_HARDEN_COMMON_LOADED=1
 
-HARDEN_VERSION="v4.3.1"
+HARDEN_VERSION="v4.3.2"
 
 # Pure ASCII logging helpers
 info() { printf '[INFO] %s\n' "$*"; }
@@ -67,10 +67,12 @@ sanitize_stream() {
   sed -E \
     -e $'s/\x1b\\[[0-9;]*[a-zA-Z]//g' \
     -e 's#((https?|socks5h?)://)[^/@[:space:]]+:[^/@[:space:]]+@#\1***:***@#g' \
+    -e 's#https?://(ntfy\.sh|api\.day\.app)/[^[:space:]"'"'"']+#[REDACTED_URL]#Ig' \
     -e 's#https?://[^[:space:]"'"'"']*(webhook|hook|bot|token|key)[^[:space:]"'"'"']*#[REDACTED_URL]#Ig' \
     -e 's#([?&](token|key|api_key|apikey|sig|signature|secret|auth|access_token|X-Amz-Signature)=)[^&[:space:]"'"'"']+#\1[REDACTED]#Ig' \
     -e 's#(Authorization[[:space:]]*:[[:space:]]*Bearer)[[:space:]]+[^[:space:]]+#\1 [REDACTED]#Ig' \
     -e 's#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)"[^"]*"#\1"[REDACTED]"#Ig' \
+    -e "s#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)[$]?'[^']*'#\1'[REDACTED]'#Ig" \
     -e 's#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)[^[:space:]"'"'"']+#\1[REDACTED]#Ig' \
     -e $'s/\xe2\x86\x92/->/g' \
   | LC_ALL=C tr -d '\r' \
@@ -95,7 +97,7 @@ tty_read() {
     __opts+=(-t "$__timeout")
   fi
 
-  if [[ -r /dev/tty && -w /dev/tty && "${HARDEN_FORCE_STDIN:-0}" -ne 1 ]]; then
+  if [[ "${HARDEN_FORCE_STDIN:-0}" -ne 1 ]] && { true </dev/tty >/dev/tty; } 2>/dev/null; then
     printf '%s' "$__prompt" >/dev/tty
     if read "${__opts[@]}" __val </dev/tty; then
       __rc=0
@@ -206,4 +208,37 @@ write_detail_header() {
       printf '%s\n' '--- EVIDENCE ---'
     } > "$detail_file"
   )
+}
+
+# Shared DoT upstream resolver/validator used by netcheck and 20_unbound_dot (F-03)
+DEFAULT_DOT_UPSTREAMS=(
+  "9.9.9.9@853#dns.quad9.net"
+  "149.112.112.112@853#dns.quad9.net"
+  "1.1.1.1@853#cloudflare-dns.com"
+  "1.0.0.1@853#cloudflare-dns.com"
+)
+
+resolve_dot_upstreams() {
+  local -a out=()
+  if [[ -n "${HARDEN_DOT_UPSTREAMS:-}" ]]; then
+    local entry
+    local -a raw_arr=()
+    IFS=',' read -r -a raw_arr <<< "$HARDEN_DOT_UPSTREAMS"
+    for entry in "${raw_arr[@]}"; do
+      entry="${entry//[[:space:]]/}"
+      [[ -z "$entry" ]] && continue
+      if [[ ! "$entry" =~ ^[0-9a-fA-F:.]+@[0-9]+#[A-Za-z0-9.-]+$ ]]; then
+        err "Invalid HARDEN_DOT_UPSTREAMS entry '${entry}' (expected ip@port#sni)."
+        return 1
+      fi
+      out+=("$entry")
+    done
+    if (( ${#out[@]} == 0 )); then
+      err "HARDEN_DOT_UPSTREAMS was set but contained no valid entries."
+      return 1
+    fi
+  else
+    out=("${DEFAULT_DOT_UPSTREAMS[@]}")
+  fi
+  printf '%s\n' "${out[@]}"
 }
