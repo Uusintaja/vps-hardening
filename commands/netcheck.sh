@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/netcheck.sh (v4.3.2) - Read-only network/proxy/DoT/NTS preflight
+# commands/netcheck.sh (v4.3.3) - Read-only network/proxy/DoT/NTS preflight
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 

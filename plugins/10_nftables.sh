@@ -247,7 +247,10 @@ cmd_verify() {
       if ! grep -q 'ssh_ratelimit_v4' <<< "$table_out" || ! grep -q 'ssh_ratelimit_v6' <<< "$table_out"; then
         status="FAIL"; notes+=("missing:ssh-ratelimit-sets")
       fi
-      if ! grep -q '169.254.169.254' <<< "$table_out" || ! grep -q 'tcp dport 25 reject' <<< "$table_out"; then
+      if ! grep -q 'chain output' <<< "$table_out" \
+         || ! grep -q '169.254.169.254' <<< "$table_out" \
+         || ! grep -q 'fd00:ec2::254' <<< "$table_out" \
+         || ! grep -q 'tcp dport 25 reject' <<< "$table_out"; then
         status="FAIL"; notes+=("missing:egress-metadata-or-smtp-reject")
       fi
     fi

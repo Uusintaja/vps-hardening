@@ -49,7 +49,13 @@ cmd_apply() {
     warn "IPv6 outbound NTS-KE (4460/TCP) unreachable; enabling chronyd -4 (IPv4-only)."
     if [[ -f /etc/default/chrony ]]; then
       if grep -q '^DAEMON_OPTS=' /etc/default/chrony; then
-        grep -Eq '^DAEMON_OPTS=.*(^|[[:space:]"'"'"'])-4([[:space:]"'"'"']|$)' /etc/default/chrony || sed -i 's/^DAEMON_OPTS="\(.*\)"/DAEMON_OPTS="\1 -4"/' /etc/default/chrony
+        if ! grep -Eq '^DAEMON_OPTS=.*(^|[[:space:]"'"'"'])-4([[:space:]"'"'"']|$)' /etc/default/chrony; then
+          if grep -Eq '^DAEMON_OPTS=".*"$' /etc/default/chrony; then
+            sed -i 's/^DAEMON_OPTS="\(.*\)"$/DAEMON_OPTS="\1 -4"/' /etc/default/chrony
+          else
+            sed -i 's/^DAEMON_OPTS=\(.*\)$/DAEMON_OPTS="\1 -4"/' /etc/default/chrony
+          fi
+        fi
       else
         echo 'DAEMON_OPTS="-F 1 -4"' >> /etc/default/chrony
       fi
@@ -89,7 +95,7 @@ cmd_verify() {
     status="NOT_APPLIED"
     notes+=("missing:00-nts.conf")
   else
-    if ! grep -q 'time.cloudflare.com' /etc/hosts 2>/dev/null || ! grep -q 'ptbtime1.ptb.de' /etc/hosts 2>/dev/null; then
+    if ! grep -q 'time.cloudflare.com' /etc/hosts 2>/dev/null || ! grep -q 'ptbtime1.ptb.de' /etc/hosts 2>/dev/null || ! grep -q 'ptbtime2.ptb.de' /etc/hosts 2>/dev/null; then
       status="DEGRADED"; notes+=("hosts-bootstrap-incomplete")
     fi
     if [[ "$(svc_state chrony.service)" != "active" ]]; then

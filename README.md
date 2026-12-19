@@ -1,4 +1,4 @@
-# Debian 13 (Trixie) VPS Hardening System (v4.3.2)
+# Debian 13 (Trixie) VPS Hardening System (v4.3.3)
 
 面向高敏个人 **Debian 13 "Trixie" (x86_64)** KVM VPS（官方 Debian 13 内核 `linux-image-amd64` / `linux-image-cloud-amd64`，无外层云安全组，主机原生 `nftables` 为唯一边界）的 **插件化安全加固套件**。
 

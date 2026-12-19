@@ -246,11 +246,21 @@ cmd_verify() {
     status="NOT_APPLIED"
     notes+=("missing:webhook-env-or-script")
   else
-    local perm
-    perm="$(stat -c '%a' /etc/alert-webhook.env 2>/dev/null || echo 777)"
-    if [[ "$perm" != "600" ]]; then
-      status="FAIL"; notes+=("env-mode=${perm}")
+    local env_meta
+    env_meta="$(stat -c '%a:%U:%G' /etc/alert-webhook.env 2>/dev/null || echo invalid)"
+    if [[ "$env_meta" != "600:root:root" ]]; then
+      status="FAIL"; notes+=("env-perm-owner=${env_meta}")
     fi
+    local s s_meta
+    for s in /usr/local/sbin/vps-notify.sh /usr/local/sbin/ssh-login-notify.sh /usr/local/sbin/harden-boot-notify.sh; do
+      if [[ -f "$s" ]]; then
+        s_meta="$(stat -c '%a:%U:%G' "$s" 2>/dev/null || echo invalid)"
+        if [[ "$s_meta" != "700:root:root" ]]; then
+          if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+          notes+=("script-perm-owner:${s##*/}=${s_meta}")
+        fi
+      fi
+    done
     if ! grep -q 'ssh-login-notify.sh' /etc/pam.d/sshd 2>/dev/null; then
       if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
       notes+=("pam-hook-missing")

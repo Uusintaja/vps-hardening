@@ -181,14 +181,21 @@ EOF
   if tty_confirm "[GATE 2] Confirm new SSH login + sudo succeeded? (Y cancels rollback; N/timeout triggers rollback)" 480; then
     systemctl stop ssh-rollback.timer 2>/dev/null || true
     rm -rf "$ssh_backup_dir"
-    # Safely remove residual /root/.ssh/authorized_keys AFTER admin SSH + sudo is confirmed (F-04)
+    # Safely remove residual /root/.ssh/authorized_keys AFTER admin SSH + sudo is confirmed (F-04/N-02)
     if [[ -e /root/.ssh/authorized_keys ]]; then
-      local first_admin="${allow_users%% *}"
-      local admin_home=""
-      admin_home="$(getent passwd "$first_admin" 2>/dev/null | cut -d: -f6 || true)"
-      if [[ -n "$admin_home" && -s "${admin_home}/.ssh/authorized_keys" ]]; then
+      local u="" u_home="" any_admin_key=0
+      for u in $allow_users; do
+        u_home="$(getent passwd "$u" 2>/dev/null | cut -d: -f6 || true)"
+        if [[ -n "$u_home" && -s "${u_home}/.ssh/authorized_keys" ]]; then
+          any_admin_key=1
+          break
+        fi
+      done
+      if [[ "$any_admin_key" -eq 1 ]]; then
         rm -f /root/.ssh/authorized_keys
         ok "Removed residual /root/.ssh/authorized_keys after Gate 2 confirmation"
+      else
+        warn "No non-empty authorized_keys found for AllowUsers (${allow_users}); keeping /root/.ssh/authorized_keys."
       fi
     fi
     ok "SSH PQ hardening finalized and rollback timer disarmed"
@@ -244,8 +251,16 @@ cmd_verify() {
     if ! grep -qi '^authenticationmethods publickey$' <<< "$sshd_out"; then
       status="FAIL"; notes+=("authenticationmethods!=publickey")
     fi
+    if ! grep -qi '^permitopen .*127\.0\.0\.1:\*' <<< "$sshd_out" \
+       || ! grep -qi '^permitopen .*\[::1\]:\*' <<< "$sshd_out"; then
+      status="FAIL"; notes+=("permitopen-incomplete")
+    fi
     if ! grep -qi '^allowusers [^[:space:]]' <<< "$sshd_out"; then
       status="FAIL"; notes+=("allowusers-missing")
+    fi
+    if [[ -e /root/.ssh/authorized_keys ]]; then
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("root-authorized-keys-present")
     fi
     if [[ "$(svc_state ssh.service)" != "active" ]]; then
       status="FAIL"; notes+=("ssh.service!=active")

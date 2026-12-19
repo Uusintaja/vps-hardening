@@ -213,7 +213,7 @@ printf 'OUTCOME=PASS\n' > "${BUNDLE_LOGS}/apply-mock/summary.env"
 # Place a dummy old .tar.xz inside LOG_BASE to verify --exclude='*.tar.xz' prevents recursion
 printf 'old-archive' > "${BUNDLE_LOGS}/old-bundle.tar.xz"
 set +e
-HARDEN_PLUGIN_DIR="$PDIR" HARDEN_LOG_BASE="$BUNDLE_LOGS" HARDEN_BUNDLE_OFFLINE=1 \
+HARDEN_PLUGIN_DIR="$PDIR" HARDEN_ALLOW_NONROOT=1 HARDEN_LOG_BASE="$BUNDLE_LOGS" HARDEN_BUNDLE_OFFLINE=1 \
   "${ROOT_DIR}/harden.sh" bundle --skip-deep >"${TMP}/bundle_skip.out" 2>&1
 rc_bskip=$?
 set -e
@@ -554,6 +554,36 @@ if [[ "$rc_nc_inv" -eq 2 && "$rc_v_inv" -eq 2 && "$LV_BEFORE" == "$LV_AFTER" && 
   pass "v4.3.2 F-03/F-11/F-12/P2-7/P2-8 netcheck strict DoT, non-root verify gate, --only symlink safety, 36 KSPP keys"
 else
   fail "v4.3.2 regression guard failed: nc_inv=${rc_nc_inv} v_inv=${rc_v_inv} lv_same=$([[ "$LV_BEFORE" == "$LV_AFTER" ]] && echo 1 || echo 0) nonroot=${rc_v_nonroot} kspp=${kspp_cnt}"
+fi
+
+# 20. v4.3.3 N-01..N-08: explicit apparmor, KSPP precheck-before-write, bundle non-root gate,
+#     DoT port/IPv4 bounds, 02_openssh_pq PermitOpen/root-key ownership, webhook 600:root:root
+rc_b_nonroot=1
+if (( EUID != 0 )); then
+  set +e
+  HARDEN_LOG_BASE="${TMP}/log_strict_det" "${ROOT_DIR}/harden.sh" bundle --skip-deep >/dev/null 2>&1
+  rc_b_nonroot=$?
+  set -e
+fi
+set +e
+HARDEN_DOT_UPSTREAMS="999.999.999.999@853#dns.quad9.net" "${ROOT_DIR}/harden.sh" netcheck >/dev/null 2>&1
+rc_dot_ip=$?
+HARDEN_DOT_UPSTREAMS="9.9.9.9@99999#dns.quad9.net" "${ROOT_DIR}/harden.sh" netcheck >/dev/null 2>&1
+rc_dot_port=$?
+set -e
+kspp_apply_first="$(awk '/^cmd_apply\(\)/{f=1;next} f && NF{print;exit}' "${ROOT_DIR}/plugins/20_kspp_sysctl.sh")"
+if [[ "$rc_b_nonroot" -eq 1 && "$rc_dot_ip" -eq 2 && "$rc_dot_port" -eq 2 ]] \
+   && grep -q 'unprivileged_userns_clone' <<< "$kspp_apply_first" \
+   && grep -Eq 'dnsutils apparmor' "${ROOT_DIR}/plugins/00_system_base.sh" \
+   && grep -q 'aa-status apparmor_parser' "${ROOT_DIR}/plugins/00_system_base.sh" \
+   && grep -q 'permitopen-incomplete' "${ROOT_DIR}/plugins/02_openssh_pq.sh" \
+   && grep -q 'root-authorized-keys-present' "${ROOT_DIR}/plugins/02_openssh_pq.sh" \
+   && ! grep -q 'root-authorized-keys-present' "${ROOT_DIR}/plugins/01_admin_sudo.sh" \
+   && grep -q '600:root:root' "${ROOT_DIR}/plugins/40_alert_webhook.sh" \
+   && grep -q '700:root:root' "${ROOT_DIR}/plugins/40_alert_webhook.sh"; then
+  pass "v4.3.3 N-01..N-08 apparmor pkg, KSPP precheck order, bundle non-root gate, DoT bounds, SSH/webhook verify"
+else
+  fail "v4.3.3 regression guard failed: b_nonroot=${rc_b_nonroot} dot_ip=${rc_dot_ip} dot_port=${rc_dot_port} kspp_first=${kspp_apply_first}"
 fi
 
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

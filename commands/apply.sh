@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/apply.sh (v4.3.2) - Batch-ordered plugin execution engine with flock, state, and signal traps
+# commands/apply.sh (v4.3.3) - Batch-ordered plugin execution engine with flock, state, and signal traps
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 

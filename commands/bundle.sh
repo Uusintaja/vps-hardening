@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/bundle.sh (v4.3.2) - Agent deep-audit runner and atomic .tar.xz log packager
+# commands/bundle.sh (v4.3.3) - Agent deep-audit runner and atomic .tar.xz log packager
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 
@@ -22,6 +22,15 @@ cmd_bundle() {
       *) err "Unknown bundle option: $1"; return 2 ;;
     esac
   done
+
+  if [[ "$ALLOW_NONROOT" -ne 1 && "${EUID}" -ne 0 ]]; then
+    err "Run 'bundle' as root or via sudo: sudo ./harden.sh bundle"
+    return 1
+  fi
+
+  local _bundle_verify_tmp=""
+  local _bundle_tmp_archive=""
+  trap 'rm -f "${_bundle_verify_tmp:-}" "${_bundle_tmp_archive:-}"' RETURN
 
   if ! command -v tar >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1; then
     err "Both 'tar' and 'xz' (package xz-utils) are required to build a .tar.xz audit bundle."
@@ -57,9 +66,8 @@ cmd_bundle() {
     fi
 
     info "Running fresh strict verification before deep audit..."
-    local verify_tmp
-    verify_tmp="$(umask 077; mktemp "${TMPDIR:-/tmp}/harden-bundle-verify.XXXXXX.raw")"
-    if cmd_verify --strict > "$verify_tmp" 2>&1; then
+    _bundle_verify_tmp="$(umask 077; mktemp "${TMPDIR:-/tmp}/harden-bundle-verify.XXXXXX.raw")"
+    if cmd_verify --strict > "$_bundle_verify_tmp" 2>&1; then
       verify_rc=0
     else
       verify_rc=$?
@@ -67,8 +75,9 @@ cmd_bundle() {
 
     init_log_dir "deep-audit" "latest-deep-audit"
     deep_dir="$RUN_DIR"
-    (umask 077; sanitize_stream < "$verify_tmp" > "${deep_dir}/00_verify_strict.txt")
-    rm -f "$verify_tmp"
+    (umask 077; sanitize_stream < "$_bundle_verify_tmp" > "${deep_dir}/00_verify_strict.txt")
+    rm -f "$_bundle_verify_tmp"
+    _bundle_verify_tmp=""
     info "Running heavy deep-audit checks into ${deep_dir}..."
 
     # 1. ssh-audit 127.0.0.1 (single-pass full capture + rc classification + 1 retry on CONNECTION_ERROR; P1-2/F-05/P3-1)
@@ -106,6 +115,7 @@ cmd_bundle() {
           printf 'SSH_AUDIT_VERSION=%s\n' "$sa_ver"
           printf 'SSH_AUDIT_RC=%s\n' "$ssh_audit_rc"
           printf 'SSH_AUDIT_STATUS=%s\n' "$ssh_audit_status"
+          printf 'SSH_AUDIT_RATE_NOTE=loopback-exempt-public-protected-by-nftables\n'
           printf -- '--- OUTPUT ---\n'
           sanitize_stream < "$sa_raw"
         } > "${deep_dir}/01_ssh_audit.txt"
@@ -261,23 +271,25 @@ cmd_bundle() {
   fi
   target_dir="$(cd -- "$target_dir" && pwd)"
 
-  local log_parent log_name archive_path tmp_archive
+  local log_parent log_name archive_path
   log_parent="$(cd -- "$(dirname -- "$LOG_BASE")" && pwd)"
   log_name="$(basename -- "$LOG_BASE")"
   archive_path="${target_dir}/vps-hardening-bundle-${ts}.tar.xz"
   # Stage archive outside LOG_BASE so GNU tar never sees LOG_BASE mutate while reading it
-  tmp_archive="$(umask 077; mktemp "${TMPDIR:-/tmp}/vps-hardening-bundle-${ts}.XXXXXX.tar.xz")"
+  _bundle_tmp_archive="$(umask 077; mktemp "${TMPDIR:-/tmp}/vps-hardening-bundle-${ts}.XXXXXX.tar.xz")"
 
   # Pack entire log directory into .tar.xz while excluding any prior .tar.xz / .tar archives (P2-5)
   if ! (
     umask 077
-    tar --exclude='*.tar.xz' --exclude='*.tar' -cJf "$tmp_archive" -C "$log_parent" "$log_name"
+    tar --exclude='*.tar.xz' --exclude='*.tar' -cJf "$_bundle_tmp_archive" -C "$log_parent" "$log_name"
   ); then
-    rm -f "$tmp_archive"
+    rm -f "$_bundle_tmp_archive"
+    _bundle_tmp_archive=""
     err "Failed to create tar.xz bundle."
     return 1
   fi
-  mv -f "$tmp_archive" "$archive_path"
+  mv -f "$_bundle_tmp_archive" "$archive_path"
+  _bundle_tmp_archive=""
   chmod 0600 "$archive_path" 2>/dev/null || true
 
   local sha size_h

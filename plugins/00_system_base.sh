@@ -105,7 +105,7 @@ cmd_apply() {
   apt_retry update
   apt_retry upgrade -y
   apt_retry install -y \
-    sudo ca-certificates curl gnupg jq nftables dnsutils \
+    sudo ca-certificates curl gnupg jq nftables dnsutils apparmor \
     unbound dns-root-data chrony systemd-zram-generator unattended-upgrades \
     apt-listchanges debsums e2fsprogs iproute2 logrotate \
     ssh-audit xz-utils
@@ -149,7 +149,7 @@ cmd_verify() {
       notes+=("tz=${tz}")
     fi
     local bin
-    for bin in nft unbound chronyd jq xz; do
+    for bin in nft unbound chronyd jq xz aa-status apparmor_parser; do
       if ! command -v "$bin" >/dev/null 2>&1; then
         status="FAIL"
         notes+=("missing:${bin}")

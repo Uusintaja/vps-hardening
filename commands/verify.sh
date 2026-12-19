@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/verify.sh (v4.3.2) - Independent read-only live verification and system posture audit
+# commands/verify.sh (v4.3.3) - Independent read-only live verification and system posture audit
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 

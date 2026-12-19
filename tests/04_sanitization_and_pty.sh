@@ -25,8 +25,10 @@ RAW_IN+=$'Authorization: Bearer eyJhbGciOi.BEARER_SECRET.sig\n'
 RAW_IN+=$'RESTIC_PASSWORD=SuperSecretPass123\n'
 RAW_IN+=$'token=plain_token_secret_456\n'
 RAW_IN+=$'API_KEY="quoted_api_secret_789"\n'
-RAW_IN+=$"SINGLE_API_KEY='sk_live_SingleQuotedSecret12345'\n"
-RAW_IN+=$"SINGLE_PASSWORD=$'MySingleQuotedPass99!'\n"
+RAW_IN+="SINGLE_API_KEY='sk_live_SingleQuotedSecret12345'"$'\n'
+RAW_IN+="SINGLE_PASSWORD=$'MySingleQuotedPass99!'"$'\n'
+RAW_IN+="ESCAPED_PASSWORD=$'My\\'EscapedQuoteSecret99'"$'\n'
+RAW_IN+=$'\033[?25lPRIVATE_CSI_CLEAN\033[?25h\n'
 RAW_IN+=$'ntfy_endpoint=https://ntfy.sh/ops-private-alert-topic-8842\n'
 RAW_IN+=$'bark_endpoint=https://api.day.app/AbCdEfGhIjKlMnOpQrStUv/\n'
 RAW_IN+=$'NORMAL_DIAG_LINE=keep_me_visible\n'
@@ -42,6 +44,8 @@ if grep -q 'NORMAL_DIAG_LINE=keep_me_visible' <<< "$CLEAN_OUT" \
    && ! grep -q 'quoted_api_secret_789' <<< "$CLEAN_OUT" \
    && ! grep -q 'sk_live_SingleQuotedSecret12345' <<< "$CLEAN_OUT" \
    && ! grep -q 'MySingleQuotedPass99!' <<< "$CLEAN_OUT" \
+   && ! grep -q 'EscapedQuoteSecret99' <<< "$CLEAN_OUT" \
+   && grep -qx 'PRIVATE_CSI_CLEAN' <<< "$CLEAN_OUT" \
    && ! grep -q 'ops-private-alert-topic-8842' <<< "$CLEAN_OUT" \
    && ! grep -q 'AbCdEfGhIjKlMnOpQrStUv' <<< "$CLEAN_OUT" \
    && ! grep -q $'\033' <<< "$CLEAN_OUT"; then

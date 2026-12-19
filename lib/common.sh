@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.3.2)
+# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.3.3)
 # ==============================================================================
 
 # Guard against double-sourcing
 [[ -n "${_VPS_HARDEN_COMMON_LOADED:-}" ]] && return 0
 _VPS_HARDEN_COMMON_LOADED=1
 
-HARDEN_VERSION="v4.3.2"
+HARDEN_VERSION="v4.3.3"
 
 # Pure ASCII logging helpers
 info() { printf '[INFO] %s\n' "$*"; }
@@ -65,14 +65,15 @@ validate_admin_username() {
 # Bearer tokens, and common key-value secrets.
 sanitize_stream() {
   sed -E \
-    -e $'s/\x1b\\[[0-9;]*[a-zA-Z]//g' \
+    -e $'s/\x1b\\[\\??[0-9;]*[a-zA-Z]//g' \
     -e 's#((https?|socks5h?)://)[^/@[:space:]]+:[^/@[:space:]]+@#\1***:***@#g' \
     -e 's#https?://(ntfy\.sh|api\.day\.app)/[^[:space:]"'"'"']+#[REDACTED_URL]#Ig' \
     -e 's#https?://[^[:space:]"'"'"']*(webhook|hook|bot|token|key)[^[:space:]"'"'"']*#[REDACTED_URL]#Ig' \
     -e 's#([?&](token|key|api_key|apikey|sig|signature|secret|auth|access_token|X-Amz-Signature)=)[^&[:space:]"'"'"']+#\1[REDACTED]#Ig' \
     -e 's#(Authorization[[:space:]]*:[[:space:]]*Bearer)[[:space:]]+[^[:space:]]+#\1 [REDACTED]#Ig' \
     -e 's#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)"[^"]*"#\1"[REDACTED]"#Ig' \
-    -e "s#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)[$]?'[^']*'#\1'[REDACTED]'#Ig" \
+    -e "s#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)[$]'(\\\\.|[^'\\\\])*'#\1'[REDACTED]'#Ig" \
+    -e "s#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)'[^']*'#\1'[REDACTED]'#Ig" \
     -e 's#([[:alnum:]_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|WEBHOOK_URL)[[:space:]]*[:=][[:space:]]*)[^[:space:]"'"'"']+#\1[REDACTED]#Ig' \
     -e $'s/\xe2\x86\x92/->/g' \
   | LC_ALL=C tr -d '\r' \
@@ -230,6 +231,30 @@ resolve_dot_upstreams() {
       if [[ ! "$entry" =~ ^[0-9a-fA-F:.]+@[0-9]+#[A-Za-z0-9.-]+$ ]]; then
         err "Invalid HARDEN_DOT_UPSTREAMS entry '${entry}' (expected ip@port#sni)."
         return 1
+      fi
+      local _ip="${entry%%@*}"
+      local _rest="${entry#*@}"
+      local _port="${_rest%%#*}"
+      if (( ${#_port} > 5 )) || (( 10#${_port} < 1 || 10#${_port} > 65535 )); then
+        err "Invalid HARDEN_DOT_UPSTREAMS port in '${entry}' (expected 1..65535)."
+        return 1
+      fi
+      if [[ "$_ip" == *:* ]]; then
+        if [[ ! "$_ip" =~ ^[0-9a-fA-F:]+$ || "$_ip" == *:::* || "$_ip" != *:*:* ]]; then
+          err "Invalid HARDEN_DOT_UPSTREAMS IPv6 address in '${entry}'."
+          return 1
+        fi
+      else
+        if [[ ! "$_ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+          err "Invalid HARDEN_DOT_UPSTREAMS IPv4 address in '${entry}'."
+          return 1
+        fi
+        local _o1 _o2 _o3 _o4
+        IFS='.' read -r _o1 _o2 _o3 _o4 <<< "$_ip"
+        if (( 10#${_o1} > 255 || 10#${_o2} > 255 || 10#${_o3} > 255 || 10#${_o4} > 255 )); then
+          err "Invalid HARDEN_DOT_UPSTREAMS IPv4 octet in '${entry}'."
+          return 1
+        fi
       fi
       out+=("$entry")
     done

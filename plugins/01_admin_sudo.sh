@@ -13,7 +13,7 @@ source "${SCRIPT_DIR}/lib/common.sh"
 PLUGIN_ID="01_admin_sudo"
 PLUGIN_BATCH="00"
 PLUGIN_CRITICALITY="required"
-PLUGIN_DESCRIPTION="Non-root admin user, strict sudo drain, empty wheel pam_wheel, root key cleanup"
+PLUGIN_DESCRIPTION="Admin user, sudoers audit, empty wheel pam_wheel, cloud-init sudoers cleanup"
 
 cmd_meta() {
   cat <<EOF
@@ -55,11 +55,19 @@ cmd_apply() {
     if [[ "$pw_state" != "P" ]]; then
       warn "Existing user '${admin_user}' has no usable sudo password (passwd -S state='${pw_state:-unknown}')."
       warn "A usable password is required before removing NOPASSWD cloud-init sudoers rules (F-04)."
-      if [[ "${HARDEN_FORCE_STDIN:-0}" -ne 1 ]] && { true </dev/tty >/dev/tty; } 2>/dev/null; then
-        passwd "$admin_user" </dev/tty >/dev/tty 2>&1
-      else
-        passwd "$admin_user"
-      fi
+      local pw_try
+      for pw_try in 1 2 3; do
+        if [[ "${HARDEN_FORCE_STDIN:-0}" -ne 1 ]] && { true </dev/tty >/dev/tty; } 2>/dev/null; then
+          if passwd "$admin_user" </dev/tty >/dev/tty 2>&1; then
+            break
+          fi
+        else
+          if passwd "$admin_user"; then
+            break
+          fi
+        fi
+        warn "Password entry failed (${pw_try}/3); try again."
+      done
       pw_state="$(passwd -S "$admin_user" 2>/dev/null | awk '{print $2}' || true)"
       if [[ "$pw_state" != "P" ]]; then
         err "User '${admin_user}' still has no usable password (state='${pw_state:-unknown}'); aborting to prevent sudo lockout."
@@ -250,10 +258,6 @@ cmd_verify() {
           notes+=("wheel-not-empty:${extra_wheel[*]}")
         fi
       fi
-    fi
-    if [[ -e /root/.ssh/authorized_keys ]]; then
-      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
-      notes+=("root-authorized-keys-present")
     fi
     if [[ -f /etc/sudoers.d/90-cloud-init-users ]]; then
       if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi

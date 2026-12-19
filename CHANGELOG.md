@@ -1,5 +1,15 @@
 # Changelog — Debian 13 VPS Hardening System
 
+## v4.3.3 (Final Hardened Baseline)
+
+基于 v4.3.2 双审计流（`v4.3.2-manual-test-audit-20261219.md` 与 `audit_report_v4.3.2.md`）的轻量收口补丁（零架构变更、零 High/P0/P1）：
+
+- **N-01（极简云镜像 AppArmor 依赖闭环）**：`plugins/00_system_base.sh` 显式安装 `apparmor` 并在 `verify` 中核验 `aa-status` 与 `apparmor_parser`，消除禁用 `APT::Install-Recommends` 时触发 `required` 级终审阻断的风险。
+- **N-02（root 公钥清理与验收单点闭环）**：将 `root-authorized-keys-present` 验收检查统一归口至实际执行清理的 `plugins/02_openssh_pq.sh`（支持 `--only 02_openssh_pq --force` 自愈），清理前遍历 `AllowUsers` 全部成员校验非空公钥；并补齐 `PermitOpen` 运行时断言。
+- **N-03（KSPP 预检顺序与 `ipv6.disable=1` 兼容）**：将 `/proc/sys/kernel/unprivileged_userns_clone` 检查移至 `20_kspp_sysctl.sh` `cmd_apply()` 第一行（落盘前失败退出，不残留无效配置）；内核禁用 IPv6（`/proc/sys/net/ipv6` 不存在）时优雅跳过 4 个 `net.ipv6.*` 键。
+- **N-04 ~ N-08 & P2-2/P2-4**：`commands/bundle.sh` 补齐 `EUID` 门禁、临时文件 `RETURN` 清理 `trap` 与 `SSH_AUDIT_RATE_NOTE` 口径说明；`sanitize_stream()` 补齐 ANSI-C 转义单引号 `$'...\''` 与私有 CSI 序列；`resolve_dot_upstreams()` 增加端口 `1..65535` 与 IPv4 `0..255` 数值边界校验；`01_admin_sudo` 交互设密增加 3 次重试容错；`40_alert_webhook` 校验 `600:root:root` 与脚本 `700:root:root`；`10_nftables` 与 `20_chrony_nts` 补齐 `chain output`/`fd00:ec2::254` 与 `ptbtime2.ptb.de`/无引号 `DAEMON_OPTS` 校验。
+- **测试套件（5 模块 / 167 断言）**：新增 N-01..N-08 回归验证。
+
 ## v4.3.2 (Dual-Audit Hardened Baseline Candidate)
 
 基于 v4.3.1 本地实机离线审计（`v4.3.1-manual-test-audit-20261219.md`）与云端动态红队审计（`antigravity_audit_report.md`）的双审闭环修复：
