@@ -1,29 +1,47 @@
 # Release Packaging Workflow
-# Triggered on v* tags or manual workflow_dispatch.
-# Job 1 (verify): read-only gate (ASCII/LF/mode, SHA256SUMS, 167-assertion suite).
-# Job 2 (release): builds clean git-archive tar.gz + zip + detached .sha256 and
-#                  publishes them to GitHub Releases for direct VPS download.
+# Triggers:
+#   1. push to main (filtered to runtime scripts and user docs; ignores .github/ and Dependabot)
+#   2. manual workflow_dispatch with choice dropdown (stable / snapshot) -- zero manual version typing
+#
+# Artifacts:
+#   - vps-hardening-<tag>.tar.gz : minimal VPS runtime bundle (scripts + tests + LICENSE + scoped SHA256SUMS, GNU tar, no pax_global_header)
+#   - vps-hardening-<tag>.zip    : full human-readable bundle (scripts + tests + docs + scoped SHA256SUMS, no git/CI metadata)
+#   - vps-hardening-<tag>.sha256 : detached SHA-256 checksums for both archives
 
 name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches:
+      - main
+    paths:
+      - 'harden.sh'
+      - 'lib/**'
+      - 'commands/**'
+      - 'plugins/**'
+      - 'tests/**'
+      - 'docs/**'
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE'
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Existing tag to package and publish (e.g. v4.3.3-baseline)"
+      release_type:
+        description: "Release channel (version is read automatically from lib/common.sh)"
         required: true
-        type: string
+        default: stable
+        type: choice
+        options:
+          - stable
+          - snapshot
       dry_run:
-        description: "Verify and package only (do not create GitHub Release)"
+        description: "Verify and package only (do not publish GitHub Release)"
         required: false
         default: false
         type: boolean
 
 concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  group: release-${{ github.event.inputs.release_type || 'stable' }}
   cancel-in-progress: false
 
 permissions:
@@ -37,29 +55,53 @@ jobs:
       contents: read
     outputs:
       target_tag: ${{ steps.resolve.outputs.target_tag }}
+      make_latest: ${{ steps.resolve.outputs.make_latest }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      release_type: ${{ steps.resolve.outputs.release_type }}
     steps:
-      - name: Resolve target tag
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve version from lib/common.sh
         id: resolve
         env:
           EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          INP_TAG: ${{ github.event.inputs.tag }}
+          INP_TYPE: ${{ github.event.inputs.release_type }}
         run: |
           set -euo pipefail
+          ver=$(sed -n 's/^HARDEN_VERSION="\([^"]*\)"$/\1/p' lib/common.sh | head -n 1)
+          printf '%s' "$ver" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$' \
+            || { echo "::error::invalid HARDEN_VERSION in lib/common.sh: $ver"; exit 1; }
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            tag="$INP_TAG"
+            rtype="${INP_TYPE:-stable}"
           else
-            tag="$REF_NAME"
+            rtype="stable"
           fi
-          printf '%s' "$tag" | grep -Eq '^v[0-9A-Za-z._-]{1,64}$' \
-            || { echo "::error::invalid release tag: $tag"; exit 1; }
-          echo "target_tag=$tag" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout target tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.resolve.outputs.target_tag }}
-          persist-credentials: false
+          short_sha=$(git rev-parse --short=7 HEAD)
+          case "$rtype" in
+            stable)
+              tag="$ver"
+              make_latest="true"
+              prerelease="false"
+              ;;
+            snapshot)
+              tag="${ver}-${short_sha}"
+              make_latest="false"
+              prerelease="true"
+              ;;
+            *)
+              echo "::error::unsupported release_type: $rtype"; exit 1
+              ;;
+          esac
+          {
+            echo "target_tag=${tag}"
+            echo "make_latest=${make_latest}"
+            echo "prerelease=${prerelease}"
+            echo "release_type=${rtype}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved release: type=${rtype} tag=${tag} commit=${short_sha}"
 
       - name: Check Pure ASCII, LF, no BOM, and POSIX modes
         run: |
@@ -102,26 +144,54 @@ jobs:
       contents: write
     env:
       TAG: ${{ needs.verify.outputs.target_tag }}
+      RELEASE_TYPE: ${{ needs.verify.outputs.release_type }}
     steps:
-      - name: Checkout target tag
+      - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.target_tag }}
           persist-credentials: false
 
-      - name: Build clean git-archive release bundles
+      - name: Build differentiated VPS tar.gz and human zip bundles
         id: pack
         run: |
           set -euo pipefail
-          mkdir -p dist
+          rm -rf dist stage-tar stage-zip
+          mkdir -p dist stage-tar/vps-hardening stage-zip/vps-hardening
+
           TAR_NAME="vps-hardening-${TAG}.tar.gz"
           ZIP_NAME="vps-hardening-${TAG}.zip"
           SUM_NAME="vps-hardening-${TAG}.sha256"
 
-          # git archive excludes .git, normalizes uid/gid=0, and preserves 0755 modes
-          git archive --format=tar.gz --prefix=vps-hardening/ -o "dist/${TAR_NAME}" HEAD
-          git archive --format=zip    --prefix=vps-hardening/ -o "dist/${ZIP_NAME}" HEAD
+          # 1. VPS runtime tar.gz: scripts + tests + LICENSE only (no docs, no git/CI metadata)
+          cp -a harden.sh lib commands plugins tests LICENSE stage-tar/vps-hardening/
 
+          # 2. Human-readable zip: scripts + tests + full docs + LICENSE (no git/CI metadata)
+          cp -a harden.sh lib commands plugins tests docs README.md CHANGELOG.md AGENTS.md SECURITY.md LICENSE stage-zip/vps-hardening/
+
+          # 3. Filter verified repo SHA256SUMS to match each bundle's exact file set
+          python3 - << 'EOF'
+          import os
+          for root in ("stage-tar/vps-hardening", "stage-zip/vps-hardening"):
+              matched = []
+              for line in open("SHA256SUMS", "r", encoding="ascii"):
+                  if not line.strip():
+                      continue
+                  _, rel = line.rstrip("\n").split("  ", 1)
+                  if os.path.isfile(os.path.join(root, rel)):
+                      matched.append(line)
+              with open(os.path.join(root, "SHA256SUMS"), "wb") as f:
+                  f.write("".join(matched).encode("ascii"))
+              os.chmod(os.path.join(root, "SHA256SUMS"), 0o644)
+          EOF
+
+          # 4. Pack tar.gz with GNU format (zero pax_global_header, uid/gid=0, deterministic sort)
+          tar --format=gnu --sort=name --owner=0 --group=0 --numeric-owner \
+            -C stage-tar -czf "dist/${TAR_NAME}" vps-hardening
+
+          # 5. Pack zip preserving POSIX executable bits
+          (cd stage-zip && zip -r -9 -q "../dist/${ZIP_NAME}" vps-hardening)
+
+          # 6. Generate detached SHA-256 manifest for both archives
           (
             cd dist
             sha256sum "${TAR_NAME}" "${ZIP_NAME}" > "${SUM_NAME}"
@@ -145,17 +215,36 @@ jobs:
             echo "commit_sha=${COMMIT_SHA}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Smoke test packaged tar.gz
+      - name: Smoke test both tar.gz and zip archives
         run: |
           set -euo pipefail
           TMPD=$(mktemp -d)
           trap 'rm -rf "$TMPD"' EXIT
           (cd dist && sha256sum -c "${{ steps.pack.outputs.sum_name }}")
-          tar -xzf "dist/${{ steps.pack.outputs.tar_name }}" -C "$TMPD"
-          test ! -e "$TMPD/vps-hardening/.git"
-          test -x "$TMPD/vps-hardening/harden.sh"
-          (cd "$TMPD/vps-hardening" && sha256sum -c SHA256SUMS --quiet && ./tests/run_all.sh >/dev/null)
-          echo "OK: release tar.gz smoke test passed"
+
+          # Verify tar.gz: no pax_global_header, no .git/.github/docs/README, checksums & tests pass
+          ! tar -tzf "dist/${{ steps.pack.outputs.tar_name }}" | grep -q 'pax_global_header'
+          mkdir -p "$TMPD/t"
+          tar -xzf "dist/${{ steps.pack.outputs.tar_name }}" -C "$TMPD/t"
+          test ! -e "$TMPD/t/vps-hardening/.git"
+          test ! -e "$TMPD/t/vps-hardening/.github"
+          test ! -e "$TMPD/t/vps-hardening/docs"
+          test ! -e "$TMPD/t/vps-hardening/README.md"
+          test -x "$TMPD/t/vps-hardening/harden.sh"
+          (cd "$TMPD/t/vps-hardening" && sha256sum -c SHA256SUMS --quiet && ./tests/run_all.sh >/dev/null)
+
+          # Verify zip: no .git/.github/.gitignore/.gitattributes, docs present, checksums pass
+          mkdir -p "$TMPD/z"
+          unzip -q "dist/${{ steps.pack.outputs.zip_name }}" -d "$TMPD/z"
+          test ! -e "$TMPD/z/vps-hardening/.git"
+          test ! -e "$TMPD/z/vps-hardening/.github"
+          test ! -e "$TMPD/z/vps-hardening/.gitignore"
+          test ! -e "$TMPD/z/vps-hardening/.gitattributes"
+          test -f "$TMPD/z/vps-hardening/docs/OPERATOR_MANUAL.md"
+          test -x "$TMPD/z/vps-hardening/harden.sh"
+          (cd "$TMPD/z/vps-hardening" && sha256sum -c SHA256SUMS --quiet)
+
+          echo "OK: both VPS tar.gz and human zip smoke tests passed"
 
       - name: Publish GitHub Release
         if: ${{ github.event.inputs.dry_run != 'true' }}
@@ -165,20 +254,20 @@ jobs:
         with:
           tag_name: ${{ env.TAG }}
           name: Debian 13 VPS Hardening ${{ env.TAG }}
-          make_latest: true
-          prerelease: false
+          make_latest: ${{ needs.verify.outputs.make_latest }}
+          prerelease: ${{ needs.verify.outputs.prerelease }}
           fail_on_unmatched_files: true
           files: |
             dist/${{ steps.pack.outputs.tar_name }}
             dist/${{ steps.pack.outputs.zip_name }}
             dist/${{ steps.pack.outputs.sum_name }}
           body: |
-            ### Debian 13 VPS Hardening `${{ env.TAG }}`
+            ### Debian 13 VPS Hardening `${{ env.TAG }}` (`${{ env.RELEASE_TYPE }}`)
 
             - **Commit**: `${{ steps.pack.outputs.commit_sha }}`
-            - **Tarball**: `${{ steps.pack.outputs.tar_name }}` (`${{ steps.pack.outputs.tar_bytes }}` bytes)
+            - **VPS Runtime Tarball** (scripts + tests + LICENSE only): `${{ steps.pack.outputs.tar_name }}` (`${{ steps.pack.outputs.tar_bytes }}` bytes)
               - SHA-256: `${{ steps.pack.outputs.tar_sha }}`
-            - **Zip**: `${{ steps.pack.outputs.zip_name }}` (`${{ steps.pack.outputs.zip_bytes }}` bytes)
+            - **Full Source & Docs Zip** (for browsing locally): `${{ steps.pack.outputs.zip_name }}` (`${{ steps.pack.outputs.zip_bytes }}` bytes)
               - SHA-256: `${{ steps.pack.outputs.zip_sha }}`
             - **CI Run**: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 

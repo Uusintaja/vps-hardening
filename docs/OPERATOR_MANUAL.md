@@ -59,11 +59,11 @@ Expected output:
 
 Now download the latest Release tarball and detached `.sha256` checksum from
 GitHub directly onto the VPS (replace `<OWNER>` and `<TAG>`, for example
-`v4.3.3-baseline`; alternatively you may `git clone` the repository):
+`v4.3.3`; alternatively you may `git clone` the repository):
 
 ```bash
 cd /root
-TAG="v4.3.3-baseline"
+TAG="v4.3.3"
 BASE="https://github.com/<OWNER>/vps-hardening/releases/download/${TAG}"
 
 # Download the clean release tarball and its external SHA-256 checksum
