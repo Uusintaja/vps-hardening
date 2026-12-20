@@ -1,0 +1,76 @@
+# Continuous Integration -- read-only verification gate
+# Runs Pure-ASCII/LF, POSIX executable-bit, SHA256SUMS, and 167-assertion test suite.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check Pure ASCII, LF, no BOM, and POSIX modes
+        run: |
+          set -euo pipefail
+          python3 - << 'EOF'
+          import subprocess, sys
+
+          lines = subprocess.check_output(["git", "ls-files", "-s"], text=True).splitlines()
+          errors = []
+          sh_count = 0
+          for line in lines:
+              meta, path = line.split("\t", 1)
+              mode = meta.split()[0]
+              if path.endswith(".sh"):
+                  sh_count += 1
+                  if mode != "100755":
+                      errors.append(f"bad mode for {path}: {mode} (expected 100755)")
+              else:
+                  if mode != "100644":
+                      errors.append(f"bad mode for {path}: {mode} (expected 100644)")
+              data = open(path, "rb").read()
+              if data.startswith(b"\xef\xbb\xbf"):
+                  errors.append(f"UTF-8 BOM in {path}")
+              if b"\r" in data:
+                  errors.append(f"CR byte in {path}")
+              for idx, b in enumerate(data):
+                  if b not in (0x09, 0x0A) and not (0x20 <= b <= 0x7E):
+                      ln = data[:idx].count(b"\n") + 1
+                      errors.append(f"non-ASCII byte {hex(b)} in {path}:{ln}")
+                      break
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: {len(lines)} tracked files verified (sh_100755={sh_count}, 100% pure ASCII + LF)")
+          EOF
+
+      - name: Verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS --quiet
+          echo "OK: SHA256SUMS verified"
+
+      - name: Run automated verification suite
+        run: |
+          set -euo pipefail
+          ./tests/run_all.sh

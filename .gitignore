@@ -1,0 +1,21 @@
+# Local logs, audit bundles, and release archives
+logs/
+reports/
+*.log
+*.tar
+*.tar.xz
+*.tar.gz
+*.zip
+*.sha256
+
+# Local environment overrides and secrets
+.env
+.env.*
+
+# Temporary and editor artifacts
+*.tmp
+*.bak
+*.swp
+*~
+.DS_Store
+Thumbs.db

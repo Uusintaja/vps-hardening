@@ -1,62 +1,129 @@
 # Debian 13 (Trixie) VPS Hardening System (v4.3.3)
 
-面向高敏个人 **Debian 13 "Trixie" (x86_64)** KVM VPS（官方 Debian 13 内核 `linux-image-amd64` / `linux-image-cloud-amd64`，无外层云安全组，主机原生 `nftables` 为唯一边界）的 **插件化安全加固套件**。
+A plugin-based, auditable security hardening suite for personal high-sensitivity
+**Debian 13 "Trixie" (`x86_64`) KVM VPS** instances running an official Debian 13
+kernel (`linux-image-amd64` or `linux-image-cloud-amd64`), where host `nftables`
+is the sole network boundary (no external cloud security group assumed).
 
-> 注：自 **v4.3.1** 起，离线/云端备份体系已正式从本仓库解耦至独立备份仓库；本仓库专注主机安全加固与可审计验收（12 个离散插件：8 `required` + 4 `optional`，外加内置 `required` 级 `system_posture` 基线检查）。
+Every file at current `HEAD` -- scripts, tests, workflows, and documentation --
+is **100% English and pure ASCII** (LF line endings) for maximum portability
+across minimal images, serial consoles, and automated agents. Earlier
+pre-baseline commits remain preserved in Git history for design traceability.
 
-完整设计规范、插件契约与审计边界详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+> **Personal Tool & Maintenance Notice**
+>
+> This is a personal infrastructure tool built for my own Debian 13 VPSes.
+> **Forks are very welcome** under the MIT License, and you are free to adapt it
+> to your own setup. However, I am lazy about maintaining public repos and **do
+> not guarantee reviewing/merging Pull Requests or responding to Issues**.
+> Provided strictly **AS IS**, without warranty of any kind -- always test on a
+> disposable VM before running on a production server.
 
-## 快速上手
+---
 
-### 1. 完整性校验与网络预检（零磁盘写入、不加锁）
+## Key Features
+
+- **Thin Orchestrator + Modular Plugins**: `harden.sh` (`<= 200` lines) routes to
+  6 unordered command modules (`commands/*.sh`) and 12 batch-ordered plugins
+  (`plugins/<NN>_*.sh`: 8 `required` + 4 `optional`), each running in an isolated
+  subshell with independent `set -Eeuo pipefail` and PID-scoped temp files.
+- **Anti-Lockout Rollback Gates**:
+  - **Gate 2 (`02_openssh_pq`)**: 10-minute `systemd-run` rollback timer + manual
+    double-terminal SSH + `sudo` confirmation before disarming and cleaning
+    `/root/.ssh/authorized_keys`.
+  - **Gate 3 (`10_nftables`)**: `nft -c -f` syntax pre-check + atomic install +
+    5-minute rollback timer + immediate rollback on rejection; never uses
+    `nft flush ruleset` (preserves Docker rules).
+- **Modern Defense-in-Depth Stack**:
+  - OpenSSH 10.0+ with post-quantum KEX (`mlkem768x25519-sha256`), public-key
+    only, `AllowUsers`, and native `PerSourcePenalties` (`32:64`).
+  - Host `nftables` (`table inet host_fw`) with per-source SSH rate limiting
+    (`10/min burst 15`, IPv4 `/32` & IPv6 `/64`), cloud metadata egress block,
+    and outbound SMTP port 25 rejection.
+  - 36-key KSPP `sysctl` baseline, AppArmor enforcement, Unbound DNS-over-TLS +
+    DNSSEC, Chrony NTS time sync, ZRAM swap, Docker Engine `>= 29.3.1` with
+    single-key GPG fingerprint verification & `userns-remap`, mandatory off-peak
+    unattended security upgrades + reboot (`04:30`), `debsums`, and optional
+    webhook alerting with HTTP `2xx` + interactive receipt confirmation (`y/n`).
+- **Dual-Consumer Verification & Agent Audit Bundle**:
+  - `sudo ./harden.sh verify --strict` produces a concise human summary on stdout
+    and a 3-layer sanitized pure-ASCII evidence tree on disk (including the
+    built-in `required` `system_posture` audit).
+  - `sudo ./harden.sh bundle` runs heavy deep-audit checks (`verify --strict`,
+    `ssh-audit`, `debsums -s`, live Docker container DNS lookup, system snapshot)
+    and packs `/var/log/vps-hardening/` into an atomic `.tar.xz` with SHA-256.
+- **Backup System Decoupled**: Since `v4.3.1`, offline/cloud backup tooling is
+  maintained in a separate repository (earlier `40_restic_backup.sh` and
+  `04_nas_backup_ops.sh` remain preserved in Git history up to tag `v4.3.0`).
+
+---
+
+## Documentation
+
+- **New to this tool?** Start with the step-by-step beginner guide:
+  [`docs/OPERATOR_MANUAL.md`](docs/OPERATOR_MANUAL.md)
+  (covers normal VPS setup from scratch, with network/Docker proxy workarounds
+  in Appendix A).
+- **Architecture, contracts, and audit rubric**:
+  [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- **For AI coding / audit agents**:
+  [`AGENTS.md`](AGENTS.md)
+- **Security policy & reporting**:
+  [`SECURITY.md`](SECURITY.md)
+- **Version history**:
+  [`CHANGELOG.md`](CHANGELOG.md)
+
+---
+
+## Quick Start (Experienced Operators)
+
 ```bash
+# 1. Verify file integrity and run the non-destructive self-test suite (non-root recommended)
 sha256sum -c SHA256SUMS
+./tests/run_all.sh
+
+# 2. Check network connectivity and plugin list (read-only, zero disk writes)
 ./harden.sh netcheck
 ./harden.sh list
-sudo ./harden.sh status
-```
-> 注：如处于代理或受限网络环境，可先导出 `HARDEN_HTTP_PROXY` / `HARDEN_HTTPS_PROXY` / `HARDEN_NO_PROXY`（支持自动透传给 `apt-get`、`curl` 并自动脱敏凭据），或通过 `HARDEN_DOT_UPSTREAMS` 指定可达的 DoT 上游（必须符合 `ip@port#sni` 格式，与 `netcheck` 严格共用同一校验逻辑；指向 `127.0.0.1`/`::1` 本地 relay 时自动放行 `do-not-query-localhost: no`）。
 
-### 2. VPS 端分阶段执行
-```bash
-# 第一阶段（以 root 运行）：执行 Batch 00（基础加固 + cloud-init 禁用 + 管理员/sudo 严格排空 + wheel 置空 + OpenSSH PQ）
+# 3. Phase 1 (as root): base packages, admin user + sudo, OpenSSH PQ (Gate 2)
 ./harden.sh apply --batch 00
 
-# 切换至新建管理员并通过 sudo 续跑：自动跳过已 DONE 的 Batch 00，依次完成 Batch 10 -> 40
+# 4. Log in as your new admin user via SSH, then run remaining batches (10 -> 40)
 sudo ./harden.sh apply
-```
-> 注：
-> - 复用既有无口令云账户时，`01_admin_sudo` 会强制先设置可用口令再移除 `90-cloud-init-users`；`/root/.ssh/authorized_keys` 会在 `02_openssh_pq` Gate 2 确认“新 SSH + sudo 均成功”后再安全移除。
-> - `40_alert_webhook` 严格校验 HTTP 2xx 响应后，强制要求操作员交互确认终端设备已**实际收到**告警（`y/n`）；未确认将回滚凭据并中止（自动化场景可通过 `HARDEN_WEBHOOK_ASSUME_RECEIVED=1` 显式跳过）。
 
-### 3. 独立验收与 Agent 深度审计打包
-```bash
-# 轻量只读验收（需 root / sudo，随时可跑，零副作用）
-sudo ./harden.sh verify
+# 5. Reboot, wait 10-15 minutes for chrony NTS convergence, then run final sign-off
+sudo reboot
+# (after reconnecting)
 sudo ./harden.sh verify --strict
-
-# 面向 Agent 的重型深度审计 + 全量日志 .tar.xz 一键打包
-# 依次执行 verify --strict / ssh-audit 127.0.0.1 / debsums -s / 容器 DNS 实测 / 系统快照，
-# 归档至 deep-audit-* 并将整个 /var/log/vps-hardening/（排除 *.tar.xz 与 *.tar）原子打包
 sudo ./harden.sh bundle
-# 如需在存在降级项（如容器 DNS skipped）时仍返回 0：
-sudo ./harden.sh bundle --allow-degraded
-# 如仅打包现有日志不跑重型实测：
-sudo ./harden.sh bundle --skip-deep
 ```
 
-`bundle` 深度审计判定与退出码：
+---
 
-| `DEEP_AUDIT_OVERALL` | 含义 | 默认退出码 | `--allow-degraded` 退出码 |
-| :--- | :--- | :---: | :---: |
-| `PASS` | `verify --strict`、`ssh-audit`、`debsums -s`、容器 DNS 全部通过 | `0` | `0` |
-| `DEGRADED` | 无 `FAIL` 项，但存在 `verify --strict` 降级（`rc=2`）或重型项为 `WARN`/`SKIPPED` | `2` | `0` |
-| `FAIL` | 存在任意 `FAIL` 项（`verify --strict` `rc=1`、`ssh-audit` `rc=3`、`debsums`/`docker_dns` 非 0） | `1` | `1` |
-| `SKIPPED` | 使用 `--skip-deep` 仅打包历史日志 | `0` | `0` |
+## Repository Layout
 
-无论判定结果如何，`bundle` 均会完成 `.tar.xz` 打包并在终端输出 `BUNDLE_COMPLETE=1`、`DEEP_AUDIT_OVERALL`、`BUNDLE_PATH` 与 `BUNDLE_SHA256`。如需用普通管理员 `scp` 下载，按终端提示执行 `sudo install -m 0600 -o <admin> <BUNDLE_PATH> /home/<admin>/` 即可。
-
-### 4. 运行随包自测套件（非破坏性，建议以非 root 用户运行）
-```bash
-./tests/run_all.sh
+```text
+vps-hardening/
+  harden.sh               # Thin orchestrator (156 lines, <= 200 line invariant)
+  lib/common.sh           # Shared pure-ASCII utilities, sanitization, TTY & DoT validation
+  commands/               # 6 unordered CLI command modules (apply, verify, bundle, netcheck, status, list)
+  plugins/                # 12 batch-ordered hardening plugins (8 required + 4 optional)
+  tests/                  # 5-module, 167-assertion non-destructive verification suite
+  docs/
+    OPERATOR_MANUAL.md    # Step-by-step beginner operator manual (proxies in Appendix A)
+    ARCHITECTURE.md       # System design, plugin contract, state machine, audit rubric
+  .github/                # CI verification, Release packaging, and Dependabot workflows
+  AGENTS.md               # Invariants and workflow instructions for AI coding/audit agents
+  SECURITY.md             # Vulnerability reporting scope and log-sanitization notice
+  CHANGELOG.md            # Release history from v3.0 through v4.3.3
+  SHA256SUMS              # Recursive SHA-256 manifest
+  .gitattributes          # Enforces LF line endings across platforms
+  LICENSE                 # MIT License
 ```
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

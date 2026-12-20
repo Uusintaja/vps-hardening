@@ -1,0 +1,199 @@
+# Release Packaging Workflow
+# Triggered on v* tags or manual workflow_dispatch.
+# Job 1 (verify): read-only gate (ASCII/LF/mode, SHA256SUMS, 167-assertion suite).
+# Job 2 (release): builds clean git-archive tar.gz + zip + detached .sha256 and
+#                  publishes them to GitHub Releases for direct VPS download.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to package and publish (e.g. v4.3.3-baseline)"
+        required: true
+        type: string
+      dry_run:
+        description: "Verify and package only (do not create GitHub Release)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      target_tag: ${{ steps.resolve.outputs.target_tag }}
+    steps:
+      - name: Resolve target tag
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INP_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INP_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          printf '%s' "$tag" | grep -Eq '^v[0-9A-Za-z._-]{1,64}$' \
+            || { echo "::error::invalid release tag: $tag"; exit 1; }
+          echo "target_tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout target tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.target_tag }}
+          persist-credentials: false
+
+      - name: Check Pure ASCII, LF, no BOM, and POSIX modes
+        run: |
+          set -euo pipefail
+          python3 - << 'EOF'
+          import subprocess, sys
+
+          lines = subprocess.check_output(["git", "ls-files", "-s"], text=True).splitlines()
+          errors = []
+          for line in lines:
+              meta, path = line.split("\t", 1)
+              mode = meta.split()[0]
+              expected = "100755" if path.endswith(".sh") else "100644"
+              if mode != expected:
+                  errors.append(f"bad mode for {path}: {mode} (expected {expected})")
+              data = open(path, "rb").read()
+              if data.startswith(b"\xef\xbb\xbf") or b"\r" in data:
+                  errors.append(f"BOM or CR in {path}")
+              for idx, b in enumerate(data):
+                  if b not in (0x09, 0x0A) and not (0x20 <= b <= 0x7E):
+                      errors.append(f"non-ASCII byte {hex(b)} in {path}")
+                      break
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: {len(lines)} tracked files verified")
+          EOF
+
+      - name: Verify SHA256SUMS and test suite
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS --quiet
+          ./tests/run_all.sh
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.verify.outputs.target_tag }}
+    steps:
+      - name: Checkout target tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.target_tag }}
+          persist-credentials: false
+
+      - name: Build clean git-archive release bundles
+        id: pack
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          TAR_NAME="vps-hardening-${TAG}.tar.gz"
+          ZIP_NAME="vps-hardening-${TAG}.zip"
+          SUM_NAME="vps-hardening-${TAG}.sha256"
+
+          # git archive excludes .git, normalizes uid/gid=0, and preserves 0755 modes
+          git archive --format=tar.gz --prefix=vps-hardening/ -o "dist/${TAR_NAME}" HEAD
+          git archive --format=zip    --prefix=vps-hardening/ -o "dist/${ZIP_NAME}" HEAD
+
+          (
+            cd dist
+            sha256sum "${TAR_NAME}" "${ZIP_NAME}" > "${SUM_NAME}"
+            cat "${SUM_NAME}"
+          )
+
+          TAR_SHA=$(awk -v f="$TAR_NAME" '$2==f {print $1}' "dist/${SUM_NAME}")
+          ZIP_SHA=$(awk -v f="$ZIP_NAME" '$2==f {print $1}' "dist/${SUM_NAME}")
+          TAR_BYTES=$(stat -c '%s' "dist/${TAR_NAME}")
+          ZIP_BYTES=$(stat -c '%s' "dist/${ZIP_NAME}")
+          COMMIT_SHA=$(git rev-parse --short=12 HEAD)
+
+          {
+            echo "tar_name=${TAR_NAME}"
+            echo "zip_name=${ZIP_NAME}"
+            echo "sum_name=${SUM_NAME}"
+            echo "tar_sha=${TAR_SHA}"
+            echo "zip_sha=${ZIP_SHA}"
+            echo "tar_bytes=${TAR_BYTES}"
+            echo "zip_bytes=${ZIP_BYTES}"
+            echo "commit_sha=${COMMIT_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test packaged tar.gz
+        run: |
+          set -euo pipefail
+          TMPD=$(mktemp -d)
+          trap 'rm -rf "$TMPD"' EXIT
+          (cd dist && sha256sum -c "${{ steps.pack.outputs.sum_name }}")
+          tar -xzf "dist/${{ steps.pack.outputs.tar_name }}" -C "$TMPD"
+          test ! -e "$TMPD/vps-hardening/.git"
+          test -x "$TMPD/vps-hardening/harden.sh"
+          (cd "$TMPD/vps-hardening" && sha256sum -c SHA256SUMS --quiet && ./tests/run_all.sh >/dev/null)
+          echo "OK: release tar.gz smoke test passed"
+
+      - name: Publish GitHub Release
+        if: ${{ github.event.inputs.dry_run != 'true' }}
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Debian 13 VPS Hardening ${{ env.TAG }}
+          make_latest: true
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/${{ steps.pack.outputs.tar_name }}
+            dist/${{ steps.pack.outputs.zip_name }}
+            dist/${{ steps.pack.outputs.sum_name }}
+          body: |
+            ### Debian 13 VPS Hardening `${{ env.TAG }}`
+
+            - **Commit**: `${{ steps.pack.outputs.commit_sha }}`
+            - **Tarball**: `${{ steps.pack.outputs.tar_name }}` (`${{ steps.pack.outputs.tar_bytes }}` bytes)
+              - SHA-256: `${{ steps.pack.outputs.tar_sha }}`
+            - **Zip**: `${{ steps.pack.outputs.zip_name }}` (`${{ steps.pack.outputs.zip_bytes }}` bytes)
+              - SHA-256: `${{ steps.pack.outputs.zip_sha }}`
+            - **CI Run**: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            #### Quick Download & Verify on a Fresh Debian 13 KVM VPS
+
+            ```bash
+            TAG="${{ env.TAG }}"
+            BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+            curl -fsSLO "${BASE}/vps-hardening-${TAG}.tar.gz"
+            curl -fsSLO "${BASE}/vps-hardening-${TAG}.sha256"
+            grep '\.tar\.gz$' "vps-hardening-${TAG}.sha256" | sha256sum -c -
+            tar -xzf "vps-hardening-${TAG}.tar.gz"
+            cd vps-hardening
+            sha256sum -c SHA256SUMS
+            ./tests/run_all.sh
+            ```
+
+            > Provided **AS IS** under the MIT License for Debian 13 (`x86_64`) KVM VPSes running an official Debian 13 kernel. Always snapshot your VPS and test on a disposable VM first.

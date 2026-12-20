@@ -1,0 +1,16 @@
+# Enforce LF line endings across all platforms (critical for Linux shell scripts)
+* text=auto eol=lf
+*.sh text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+SHA256SUMS text eol=lf
+LICENSE text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# Binary archives
+*.tar binary
+*.tar.gz binary
+*.tar.xz binary
+*.zip binary
