@@ -14,3 +14,6 @@ LICENSE text eol=lf
 *.tar.gz binary
 *.tar.xz binary
 *.zip binary
+
+# Exclude GitHub CI/CD metadata from git archive release bundles
+.github export-ignore
