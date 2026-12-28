@@ -181,6 +181,9 @@ server:
     cache-min-ttl: 60
     cache-max-ttl: 86400
     prefetch: yes
+    serve-expired: yes
+    serve-expired-ttl: 86400
+    serve-expired-client-timeout: 1800
 
     verbosity: 0
     log-queries: no
@@ -302,14 +305,29 @@ cmd_verify() {
     fi
   fi
 
-  local summary="unbound_dot=${status}"
-  (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
-
   local fwd_addrs="" dnq_cfg=""
   if [[ -f /etc/unbound/unbound.conf.d/00-hardening.conf ]]; then
     fwd_addrs="$(awk '/^[[:space:]]*forward-addr:[[:space:]]*/{print $2}' /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null | paste -sd ',' - || true)"
     dnq_cfg="$(awk '/^[[:space:]]*do-not-query-localhost:[[:space:]]*/{print $2; exit}' /etc/unbound/unbound.conf.d/00-hardening.conf 2>/dev/null || true)"
+    if [[ "$status" != "NOT_APPLIED" && -n "$fwd_addrs" ]]; then
+      local _u _host _priv_hit=0
+      IFS=',' read -r -a _fwd_arr <<< "$fwd_addrs"
+      for _u in "${_fwd_arr[@]}"; do
+        _host="${_u%%@*}"
+        if [[ "$_host" =~ ^(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.) || "$_host" == "::1" ]]; then
+          _priv_hit=1
+          break
+        fi
+      done
+      if [[ "$_priv_hit" -eq 1 && "${HARDEN_ALLOW_LAB_DOT:-0}" -ne 1 ]]; then
+        if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+        notes+=("lab-private-dot-upstream")
+      fi
+    fi
   fi
+
+  local summary="unbound_dot=${status}"
+  (( ${#notes[@]} > 0 )) && summary="${summary} (${notes[*]})"
 
   write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
   {

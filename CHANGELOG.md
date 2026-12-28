@@ -1,5 +1,50 @@
 # Changelog -- Debian 13 VPS Hardening System
 
+## v4.4.0 (Docker-Safe nftables, Guarded Skip, DNS Resilience & Journald Retention)
+
+Targeted OS-baseline hardening release driven by real-host simulation and
+independent security audit findings (zero business/proxy coupling; all runtime
+scripts and docs remain 100% English + pure ASCII LF):
+
+- **Docker-Safe `nftables.service` `ExecStop` Drop-in (`plugins/10_nftables.sh`)**:
+  Debian 13's stock `nftables.service` runs `ExecStop=/usr/sbin/nft flush ruleset`,
+  which silently wipes Docker `ip nat`/`ip filter` tables on `systemctl restart nftables`.
+  `10_nftables.sh` now installs `/etc/systemd/system/nftables.service.d/no-flush-all.conf`
+  via an idempotent `install_docker_safe_dropin()` helper overriding `ExecStop`
+  with `ExecStop=-/usr/sbin/nft delete table inet host_fw` (the `-` prefix
+  prevents stop errors when the table is absent). On existing hosts that hit
+  `GUARDED_SKIP`, `install_docker_safe_dropin()` still runs under root+systemd
+  before exiting `75` so upgrades never stall on `missing:nftables-no-flush-dropin`.
+- **Non-Destructive `GUARDED_SKIP` Exit Contract (`plugins/10_nftables.sh`, `commands/apply.sh`)**:
+  `10_nftables.sh` now recognizes the explicit `# vps-hardening:externally-managed`
+  comment marker alongside `cn_ipv4`/`dport 443` and exits with reserved code `75`
+  (`GUARDED_SKIP`) instead of `1`. `commands/apply.sh` treats `rc=75` as a
+  non-fatal guarded skip, preserving `STATUS=DONE` (with `GUARDED_SKIP=1`) in the
+  state file instead of overwriting it with `STATUS=FAILED`.
+- **Baseline Firewall Defense-in-Depth (`plugins/10_nftables.sh`)**:
+  Added `ip protocol tcp ip hdrlength > 5 counter drop` in `chain input` (before
+  `ct state established,related accept`) to drop IPv4 TCP packets with IP options,
+  and added outbound/forward rejection for high-risk mail/SMB ports
+  `{ 465, 587, 135, 137-139, 445 }` while preserving the standalone
+  `tcp dport 25 reject` line.
+- **Unbound RFC 8767 Resilience & Lab Upstream Guard (`plugins/20_unbound_dot.sh`)**:
+  Enabled `serve-expired: yes` (`serve-expired-ttl: 86400`,
+  `serve-expired-client-timeout: 1800`) in `00-hardening.conf` so transient
+  upstream DoT stalls do not break local resolution. `cmd_verify` now flags
+  loopback (`127.0.0.0/8`, `::1`) or RFC1918 private `forward-addr` entries as
+  `DEGRADED (lab-private-dot-upstream)` by default to prevent lab DNS configs
+  from leaking into production; local lab simulations can explicitly opt in with
+  `HARDEN_ALLOW_LAB_DOT=1` when running `verify --strict`.
+- **Journald Retention Cap & Explicit UTC Reboot Clarity (`plugins/30_unattended_upgrades.sh`)**:
+  Added configurable `MaxRetentionSec` (default `7day` via
+  `HARDEN_JOURNAL_RETENTION`) to `/etc/systemd/journald.conf.d/00-limits.conf`
+  with strict systemd timespan validation and `cmd_verify` enforcement
+  (`missing:journald-max-retention`). Preserved the globally neutral `04:30`
+  default for `HARDEN_REBOOT_TIME` while explicitly labeling the reboot and guard
+  windows as UTC so operators in non-UTC timezones can tune `HARDEN_REBOOT_TIME`
+  intentionally.
+- **Test suite**: 5 modules / 172 assertions PASS.
+
 ## v4.3.3-baseline (Public GitHub Repository Baseline)
 
 - Converted all `HEAD` repository documentation (`README.md`, `CHANGELOG.md`,

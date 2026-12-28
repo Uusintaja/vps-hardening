@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/apply.sh (v4.3.3) - Batch-ordered plugin execution engine with flock, state, and signal traps
+# commands/apply.sh (v4.4.0) - Batch-ordered plugin execution engine with flock, state, and signal traps
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 
@@ -255,6 +255,22 @@ cmd_apply() {
         OPTIONAL_PASS=$((OPTIONAL_PASS + 1))
       fi
       [[ "$batch" == "00" ]] && batch00_ran=1
+    elif [[ "$prc" -eq 75 ]]; then
+      (
+        umask 077
+        {
+          printf 'PLUGIN_ID=%s\n' "$pid"
+          printf 'BATCH=%s\n' "$batch"
+          printf 'CRITICALITY=%s\n' "$crit"
+          printf 'STATUS=DONE\n'
+          printf 'EXIT_CODE=75\n'
+          printf 'GUARDED_SKIP=1\n'
+          printf 'UPDATED_UTC=%s\n' "$(date -u +%FT%TZ)"
+          printf 'RUN_ID=%s\n' "$RUN_ID"
+        } > "$state_file"
+      )
+      printf '[Batch %s] %-24s -> GUARDED_SKIP (externally managed config preserved; %ss)\n' "$batch" "$pid" "$elapsed"
+      SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
     else
       (
         umask 077

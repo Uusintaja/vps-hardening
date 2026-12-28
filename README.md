@@ -1,4 +1,4 @@
-# Debian 13 (Trixie) VPS Hardening System (v4.3.3)
+# Debian 13 (Trixie) VPS Hardening System (v4.4.0)
 
 A plugin-based, auditable security hardening suite for personal high-sensitivity
 **Debian 13 "Trixie" (`x86_64`) KVM VPS** instances running an official Debian 13
@@ -43,7 +43,7 @@ pre-baseline commits remain preserved in Git history for design traceability.
   - 36-key KSPP `sysctl` baseline, AppArmor enforcement, Unbound DNS-over-TLS +
     DNSSEC, Chrony NTS time sync, ZRAM swap, Docker Engine `>= 29.3.1` with
     single-key GPG fingerprint verification & `userns-remap`, mandatory off-peak
-    unattended security upgrades + reboot (`04:30`), `debsums`, and optional
+    unattended security upgrades + reboot (`04:30 UTC`, configurable via `HARDEN_REBOOT_TIME`), `journald` `MaxRetentionSec=7day`, `debsums`, and optional
     webhook alerting with HTTP `2xx` + interactive receipt confirmation (`y/n`).
 - **Dual-Consumer Verification & Agent Audit Bundle**:
   - `sudo ./harden.sh verify --strict` produces a concise human summary on stdout
@@ -109,14 +109,14 @@ vps-hardening/
   lib/common.sh           # Shared pure-ASCII utilities, sanitization, TTY & DoT validation
   commands/               # 6 unordered CLI command modules (apply, verify, bundle, netcheck, status, list)
   plugins/                # 12 batch-ordered hardening plugins (8 required + 4 optional)
-  tests/                  # 5-module, 167-assertion non-destructive verification suite
+  tests/                  # 5-module, 172-assertion non-destructive verification suite
   docs/
     OPERATOR_MANUAL.md    # Step-by-step beginner operator manual (proxies in Appendix A)
     ARCHITECTURE.md       # System design, plugin contract, state machine, audit rubric
   .github/                # CI verification, Release packaging, and Dependabot workflows
   AGENTS.md               # Invariants and workflow instructions for AI coding/audit agents
   SECURITY.md             # Vulnerability reporting scope and log-sanitization notice
-  CHANGELOG.md            # Release history from v3.0 through v4.3.3
+  CHANGELOG.md            # Release history from v3.0 through v4.4.0
   SHA256SUMS              # Recursive SHA-256 manifest
   .gitattributes          # Enforces LF line endings across platforms
   LICENSE                 # MIT License

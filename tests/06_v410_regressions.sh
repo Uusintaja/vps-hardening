@@ -586,5 +586,133 @@ else
   fail "v4.3.3 regression guard failed: b_nonroot=${rc_b_nonroot} dot_ip=${rc_dot_ip} dot_port=${rc_dot_port} kspp_first=${kspp_apply_first}"
 fi
 
+# 21. v4.4.0: GUARDED_SKIP (rc=75) in commands/apply.sh preserves STATUS=DONE without FAILED pollution
+mkdir -p "${TMP}/p_guard" "${TMP}/st_guard" "${TMP}/log_guard"
+cat <<'EOF' > "${TMP}/p_guard/10_mock_guard.sh"
+#!/usr/bin/env bash
+case "${1:-}" in
+  meta)
+    printf 'PLUGIN_ID=10_mock_guard\nPLUGIN_BATCH=10\nPLUGIN_CRITICALITY=required\nPLUGIN_DESCRIPTION=Mock guarded plugin\n'
+    ;;
+  apply)
+    printf '[WARN] Mock externally managed config detected; GUARDED_SKIP.\n' >&2
+    exit 75
+    ;;
+  verify)
+    printf 'PLUGIN_ID=10_mock_guard\nSTATUS=PASS\nSUMMARY=ok\n--- EVIDENCE ---\n' > "$2"
+    exit 0
+    ;;
+esac
+EOF
+chmod 0755 "${TMP}/p_guard/10_mock_guard.sh"
+printf 'PLUGIN_ID=10_mock_guard\nBATCH=10\nCRITICALITY=required\nSTATUS=DONE\nEXIT_CODE=0\nUPDATED_UTC=2026-01-01T00:00:00Z\nRUN_ID=prior\n' > "${TMP}/st_guard/10_mock_guard.env"
+set +e
+HARDEN_PLUGIN_DIR="${TMP}/p_guard" HARDEN_STATE_DIR="${TMP}/st_guard" HARDEN_LOG_BASE="${TMP}/log_guard" \
+  HARDEN_LOCK_FILE="${TMP}/guard.lock" HARDEN_ALLOW_NONROOT=1 \
+  "${ROOT_DIR}/harden.sh" apply --only 10_mock_guard --force >"${TMP}/guard_apply.out" 2>&1
+rc_guard_apply=$?
+HARDEN_PLUGIN_DIR="${TMP}/p_guard" HARDEN_STATE_DIR="${TMP}/st_guard" HARDEN_LOG_BASE="${TMP}/log_guard" \
+  HARDEN_ALLOW_NONROOT=1 \
+  "${ROOT_DIR}/harden.sh" status >"${TMP}/guard_status.out" 2>&1
+rc_guard_status=$?
+set -e
+if [[ "$rc_guard_apply" -eq 0 && "$rc_guard_status" -eq 0 ]] \
+   && grep -q 'GUARDED_SKIP' "${TMP}/guard_apply.out" \
+   && grep -q '^STATUS=DONE$' "${TMP}/st_guard/10_mock_guard.env" \
+   && grep -q '^GUARDED_SKIP=1$' "${TMP}/st_guard/10_mock_guard.env" \
+   && grep -q '^SKIPPED_COUNT=1$' "${TMP}/log_guard/latest-apply/summary.env" \
+   && grep -Eq '10_mock_guard[[:space:]]+required[[:space:]]+DONE' "${TMP}/guard_status.out"; then
+  pass "v4.4.0 GUARDED_SKIP (rc=75) preserves STATUS=DONE and increments SKIPPED_COUNT cleanly"
+else
+  fail "v4.4.0 GUARDED_SKIP failed: apply_rc=${rc_guard_apply} status_rc=${rc_guard_status}"
+fi
+
+# 22. v4.4.0: 10_nftables guard (externally-managed marker + dport 443 -> rc=75), Docker-safe ExecStop drop-in,
+#     IP options drop before established/related, and standalone SMTP 25 + high-risk egress port rejection
+mkdir -p "${TMP}/nft_test/plugins"
+ln -s "${ROOT_DIR}/lib" "${TMP}/nft_test/lib"
+sed "s|/etc/nftables.conf|${TMP}/nft_test/nftables.conf|g" "${ROOT_DIR}/plugins/10_nftables.sh" > "${TMP}/nft_test/plugins/10_nftables_copy.sh"
+chmod 0755 "${TMP}/nft_test/plugins/10_nftables_copy.sh"
+printf '# vps-hardening:externally-managed\ntable inet host_fw {}\n' > "${TMP}/nft_test/nftables.conf"
+set +e
+"${TMP}/nft_test/plugins/10_nftables_copy.sh" apply >"${TMP}/nft_test/marker.out" 2>&1
+rc_nft_marker=$?
+printf 'table inet host_fw { chain input { tcp dport 443 accept; } }\n' > "${TMP}/nft_test/nftables.conf"
+"${TMP}/nft_test/plugins/10_nftables_copy.sh" apply >"${TMP}/nft_test/p443.out" 2>&1
+rc_nft_443=$?
+set -e
+hdr_line="$(grep -n 'ip protocol tcp ip hdrlength > 5 counter drop' "${ROOT_DIR}/plugins/10_nftables.sh" | head -n1 | cut -d: -f1)"
+est_line="$(grep -n 'ct state established,related accept' "${ROOT_DIR}/plugins/10_nftables.sh" | tail -n1 | cut -d: -f1)"
+if [[ "$rc_nft_marker" -eq 75 && "$rc_nft_443" -eq 75 ]] \
+   && [[ -n "$hdr_line" && -n "$est_line" ]] && (( hdr_line < est_line )) \
+   && grep -q 'no-flush-all.conf' "${ROOT_DIR}/plugins/10_nftables.sh" \
+   && grep -q 'ExecStop=-/usr/sbin/nft delete table inet host_fw' "${ROOT_DIR}/plugins/10_nftables.sh" \
+   && grep -q 'install_docker_safe_dropin' "${ROOT_DIR}/plugins/10_nftables.sh" \
+   && grep -q 'missing:nftables-no-flush-dropin' "${ROOT_DIR}/plugins/10_nftables.sh" \
+   && grep -q 'tcp dport { 465, 587, 135, 137-139, 445 } reject' "${ROOT_DIR}/plugins/10_nftables.sh" \
+   && grep -q '^[[:space:]]*tcp dport 25 reject$' "${ROOT_DIR}/plugins/10_nftables.sh"; then
+  pass "v4.4.0 10_nftables guard rc=75, Docker-safe ExecStop drop-in, IP options drop, and egress rejects verified"
+else
+  fail "v4.4.0 10_nftables guard/hardening failed: marker_rc=${rc_nft_marker} p443_rc=${rc_nft_443} hdr=${hdr_line} est=${est_line}"
+fi
+
+# 23. v4.4.0: 20_unbound_dot RFC 8767 serve-expired directives & private/RFC1918 DoT upstream DEGRADED check
+mkdir -p "${TMP}/ub_test/plugins"
+ln -s "${ROOT_DIR}/lib" "${TMP}/ub_test/lib"
+sed -e "s|/etc/unbound/unbound.conf.d/00-hardening.conf|${TMP}/ub_test/00-hardening.conf|g" \
+    -e "s|/etc/resolv.conf|${TMP}/ub_test/resolv.conf|g" \
+    "${ROOT_DIR}/plugins/20_unbound_dot.sh" > "${TMP}/ub_test/plugins/20_unbound_copy.sh"
+chmod 0755 "${TMP}/ub_test/plugins/20_unbound_copy.sh"
+cat <<'EOF' > "${TMP}/ub_test/00-hardening.conf"
+server:
+    do-not-query-localhost: no
+forward-zone:
+    name: "."
+    forward-tls-upstream: yes
+    forward-addr: 192.168.200.1@18853#cloudflare-dns.com
+EOF
+printf 'nameserver 127.0.0.1\n' > "${TMP}/ub_test/resolv.conf"
+set +e
+"${TMP}/ub_test/plugins/20_unbound_copy.sh" verify "${TMP}/ub_test/detail_priv.txt" >/dev/null 2>&1
+rc_ub_priv=$?
+HARDEN_ALLOW_LAB_DOT=1 "${TMP}/ub_test/plugins/20_unbound_copy.sh" verify "${TMP}/ub_test/detail_allow.txt" >/dev/null 2>&1
+rc_ub_allow=$?
+set -e
+if grep -q 'serve-expired: yes' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
+   && grep -q 'serve-expired-ttl: 86400' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
+   && grep -q 'serve-expired-client-timeout: 1800' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
+   && grep -q 'lab-private-dot-upstream' "${TMP}/ub_test/detail_priv.txt" \
+   && ! grep -q 'lab-private-dot-upstream' "${TMP}/ub_test/detail_allow.txt"; then
+  pass "v4.4.0 20_unbound_dot RFC 8767 serve-expired, private DoT DEGRADED, and HARDEN_ALLOW_LAB_DOT=1 opt-in verified"
+else
+  fail "v4.4.0 20_unbound_dot check failed: rc_ub_priv=${rc_ub_priv} rc_ub_allow=${rc_ub_allow}"
+fi
+
+# 24. v4.4.0: 30_unattended_upgrades HARDEN_JOURNAL_RETENTION validation, MaxRetentionSec verify, and UTC neutrality
+set +e
+HARDEN_JOURNAL_RETENTION="bad-span" "${ROOT_DIR}/plugins/30_unattended_upgrades.sh" apply >"${TMP}/jr_inv.out" 2>&1
+rc_jr_inv=$?
+set -e
+if [[ "$rc_jr_inv" -eq 1 ]] \
+   && grep -q 'HARDEN_REBOOT_TIME:-04:30' "${ROOT_DIR}/plugins/30_unattended_upgrades.sh" \
+   && grep -q 'HARDEN_JOURNAL_RETENTION:-7day' "${ROOT_DIR}/plugins/30_unattended_upgrades.sh" \
+   && grep -q 'MaxRetentionSec=' "${ROOT_DIR}/plugins/30_unattended_upgrades.sh" \
+   && grep -q 'missing:journald-max-retention' "${ROOT_DIR}/plugins/30_unattended_upgrades.sh" \
+   && grep -q 'mandatory UTC reboot window' "${ROOT_DIR}/plugins/30_unattended_upgrades.sh"; then
+  pass "v4.4.0 30_unattended_upgrades journald retention guard, UTC clarity, and neutral 04:30 default verified"
+else
+  fail "v4.4.0 30_unattended_upgrades check failed: rc_jr_inv=${rc_jr_inv}"
+fi
+
+# 25. v4.4.0: version consistency across runtime and top-level metadata
+if grep -q '^HARDEN_VERSION="v4.4.0"$' "${ROOT_DIR}/lib/common.sh" \
+   && grep -q '(v4.4.0)' "${ROOT_DIR}/harden.sh" \
+   && { [[ ! -f "${ROOT_DIR}/README.md" ]] || grep -q '^# Debian 13 (Trixie) VPS Hardening System (v4.4.0)$' "${ROOT_DIR}/README.md"; } \
+   && { [[ ! -f "${ROOT_DIR}/CHANGELOG.md" ]] || grep -q '^## v4.4.0 ' "${ROOT_DIR}/CHANGELOG.md"; }; then
+  pass "v4.4.0 version consistency verified across runtime and documentation"
+else
+  fail "v4.4.0 version consistency check failed"
+fi
+
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

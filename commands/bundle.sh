@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/bundle.sh (v4.3.3) - Agent deep-audit runner and atomic .tar.xz log packager
+# commands/bundle.sh (v4.4.0) - Agent deep-audit runner and atomic .tar.xz log packager
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 

@@ -1,4 +1,4 @@
-# Debian 13 VPS Hardening v4.3.3 -- Operator Manual
+# Debian 13 VPS Hardening v4.4.0 -- Operator Manual
 
 A step-by-step, beginner-friendly guide to hardening a fresh **Debian 13
 "Trixie" (`x86_64`) KVM VPS** using `harden.sh`.
@@ -59,11 +59,11 @@ Expected output:
 
 Now download the latest Release tarball and detached `.sha256` checksum from
 GitHub directly onto the VPS (replace `<OWNER>` and `<TAG>`, for example
-`v4.3.3`; alternatively you may `git clone` the repository):
+`v4.4.0`; alternatively you may `git clone` the repository):
 
 ```bash
 cd /root
-TAG="v4.3.3"
+TAG="v4.4.0"
 BASE="https://github.com/<OWNER>/vps-hardening/releases/download/${TAG}"
 
 # Download the clean release tarball and its external SHA-256 checksum
@@ -358,6 +358,10 @@ sudo -E ./harden.sh apply --only 20_unbound_dot --force
 
 - When pointing at `127.0.0.1` or `::1`, `20_unbound_dot.sh` automatically sets
   `do-not-query-localhost: no` in Unbound.
+- By default, `verify` flags loopback/RFC1918 DoT upstreams as `DEGRADED
+  (lab-private-dot-upstream)` to prevent lab configs from leaking into
+  production. In local lab simulations, pass `HARDEN_ALLOW_LAB_DOT=1` to
+  `verify --strict` to explicitly allow a private relay.
 
 ### A.3 Docker Proxy / Pre-Pulling `alpine` for `bundle`
 

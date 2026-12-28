@@ -23,11 +23,29 @@ PLUGIN_DESCRIPTION=${PLUGIN_DESCRIPTION}
 EOF
 }
 
+install_docker_safe_dropin() {
+  # Override Debian nftables.service ExecStop so 'systemctl restart nftables' only deletes table inet host_fw (preserves Docker tables)
+  install -d -m 0755 /etc/systemd/system/nftables.service.d
+  cat <<'EOF' > /etc/systemd/system/nftables.service.d/no-flush-all.conf
+[Service]
+ExecStop=
+ExecStop=-/usr/sbin/nft delete table inet host_fw
+EOF
+  chmod 0644 /etc/systemd/system/nftables.service.d/no-flush-all.conf
+  systemctl daemon-reload
+}
+
 cmd_apply() {
-  # Guard against Document 2 chained-proxy ruleset (cn_ipv4 or dport 443) overwrite
-  if [[ -f /etc/nftables.conf ]] && sed 's/#.*//' /etc/nftables.conf 2>/dev/null | grep -Eq '(^|[^[:alnum:]_])(cn_ipv4|dport[[:space:]]+443)([^[:alnum:]_]|$)'; then
-    err "Detected Document 2 or custom 443 ruleset (cn_ipv4 or dport 443) in /etc/nftables.conf; refusing to overwrite."
-    exit 1
+  # Guard against externally managed or custom 443 ruleset overwrite (GUARDED_SKIP rc=75)
+  if [[ -f /etc/nftables.conf ]]; then
+    if grep -Eq '^[[:space:]]*#[[:space:]]*vps-hardening:externally-managed([[:space:]]|$)' /etc/nftables.conf 2>/dev/null \
+       || sed 's/#.*//' /etc/nftables.conf 2>/dev/null | grep -Eq '(^|[^[:alnum:]_])(cn_ipv4|dport[[:space:]]+443)([^[:alnum:]_]|$)'; then
+      if [[ "${EUID}" -eq 0 && -d /run/systemd/system ]]; then
+        install_docker_safe_dropin
+      fi
+      warn "Detected externally managed or custom 443 ruleset in /etc/nftables.conf; refusing to overwrite (GUARDED_SKIP)."
+      exit 75
+    fi
   fi
 
   systemctl disable --now ufw 2>/dev/null || true
@@ -131,6 +149,7 @@ table inet host_fw {
         type filter hook input priority 0; policy drop;
 
         iif "lo" accept
+        ip protocol tcp ip hdrlength > 5 counter drop
         ct state established,related accept
         ct state invalid drop
 
@@ -155,6 +174,7 @@ ${ssh_allow_rules}        tcp dport 22 ct state new update @ssh_ratelimit_v4 { i
         ip daddr 169.254.169.254 reject
         ip6 daddr fd00:ec2::254 reject
         tcp dport 25 reject
+        tcp dport { 465, 587, 135, 137-139, 445 } reject
     }
 
     chain output {
@@ -162,6 +182,7 @@ ${ssh_allow_rules}        tcp dport 22 ct state new update @ssh_ratelimit_v4 { i
         ip daddr 169.254.169.254 reject
         ip6 daddr fd00:ec2::254 reject
         tcp dport 25 reject
+        tcp dport { 465, 587, 135, 137-139, 445 } reject
     }
 }
 EOF
@@ -212,9 +233,10 @@ EOF
 
   if [[ "$confirmed" -eq 1 ]]; then
     systemctl stop nft-rollback.timer 2>/dev/null || true
+    install_docker_safe_dropin
     systemctl enable --now nftables
     cp -a /etc/nftables.conf /etc/nftables.rollback.conf
-    ok "nftables persisted and rollback anchor updated"
+    ok "nftables persisted, Docker-safe ExecStop drop-in installed, and rollback anchor updated"
   else
     /usr/sbin/nft -f /etc/nftables.rollback.conf 2>/dev/null || true
     systemctl stop nft-rollback.timer 2>/dev/null || true
@@ -261,6 +283,17 @@ cmd_verify() {
     if [[ "$(svc_state nftables.service)" != "active" ]]; then
       status="FAIL"; notes+=("nftables.service!=active")
     fi
+    if [[ ! -f /etc/systemd/system/nftables.service.d/no-flush-all.conf ]] \
+       || ! grep -q 'delete table inet host_fw' /etc/systemd/system/nftables.service.d/no-flush-all.conf 2>/dev/null; then
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("missing:nftables-no-flush-dropin")
+    fi
+  fi
+
+  local dropin_state="missing"
+  if [[ -f /etc/systemd/system/nftables.service.d/no-flush-all.conf ]] \
+     && grep -q 'delete table inet host_fw' /etc/systemd/system/nftables.service.d/no-flush-all.conf 2>/dev/null; then
+    dropin_state="present"
   fi
 
   local summary="nftables=${status}"
@@ -269,6 +302,7 @@ cmd_verify() {
   write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
   {
     printf 'NFTABLES_SERVICE=%s\n' "$(svc_state nftables.service)"
+    printf 'NFTABLES_NO_FLUSH_DROPIN=%s\n' "$dropin_state"
     printf '%s\n' "$table_out"
   } >> "$detail_file"
 

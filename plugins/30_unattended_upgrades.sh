@@ -38,7 +38,12 @@ calc_guard_time() {
 cmd_apply() {
   local reboot_time="${HARDEN_REBOOT_TIME:-04:30}"
   if [[ ! "$reboot_time" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
-    err "Invalid HARDEN_REBOOT_TIME='${reboot_time}' (expected 24h HH:MM, e.g. 04:30)."
+    err "Invalid HARDEN_REBOOT_TIME='${reboot_time}' (expected 24h UTC HH:MM, e.g. 04:30)."
+    exit 1
+  fi
+  local journal_retention="${HARDEN_JOURNAL_RETENTION:-7day}"
+  if [[ ! "$journal_retention" =~ ^[0-9]+(s|sec|m|min|h|hour|d|day|days|w|week|weeks|month|months|y|year|years)$ ]]; then
+    err "Invalid HARDEN_JOURNAL_RETENTION='${journal_retention}' (expected systemd timespan, e.g. 7day, 14d)."
     exit 1
   fi
   local guard_time
@@ -145,18 +150,19 @@ ExecStartPost=/usr/local/sbin/check-apt-upgrade.sh
 EOF
 
   install -d -m 0755 /etc/systemd/journald.conf.d
-  cat <<'EOF' > /etc/systemd/journald.conf.d/00-limits.conf
+  cat <<EOF > /etc/systemd/journald.conf.d/00-limits.conf
 [Journal]
 Storage=persistent
 SystemMaxUse=300M
 SystemKeepFree=2G
 SystemMaxFileSize=50M
+MaxRetentionSec=${journal_retention}
 EOF
 
   systemctl daemon-reload
   systemctl enable --now apt-daily.timer apt-daily-upgrade.timer harden-reboot-guard.timer
   systemctl restart systemd-journald
-  ok "Unattended upgrades, mandatory reboot window (${reboot_time}), guard (${guard_time}), and journald limits configured"
+  ok "Unattended upgrades, mandatory UTC reboot window (${reboot_time} UTC), guard (${guard_time} UTC), and journald limits (MaxRetentionSec=${journal_retention}) configured"
 }
 
 cmd_verify() {
@@ -178,6 +184,10 @@ cmd_verify() {
     if [[ ! -f /etc/systemd/system.conf.d/90-harden-fast-reboot.conf ]]; then
       if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
       notes+=("missing:90-harden-fast-reboot.conf")
+    fi
+    if ! grep -Eq '^[[:space:]]*MaxRetentionSec=' /etc/systemd/journald.conf.d/00-limits.conf 2>/dev/null; then
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("missing:journald-max-retention")
     fi
     if [[ "$(svc_state apt-daily.timer)" != "active" ]]; then
       status="FAIL"; notes+=("apt-daily.timer!=active")

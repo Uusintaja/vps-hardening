@@ -49,8 +49,8 @@ verification workflow for AI coding agents and audit agents working on
      require `AuthenticationMethods publickey`, `PasswordAuthentication no`,
      `PermitRootLogin no`, PQ KEX `mlkem768x25519-sha256`, and loopback
      exemptions (`127.0.0.0/8,::1/128`, `PermitOpen 127.0.0.1:* [::1]:*`).
-   - Off-peak unattended security reboot (`04:30`) is mandatory (no disable
-     toggle).
+   - Off-peak unattended security reboot (`04:30 UTC` default, tunable via
+     `HARDEN_REBOOT_TIME`) is mandatory (no disable toggle).
    - Docker APT GPG key must pass `verify_single_gpg_key()` (exactly one `pub:`
      key matching exact primary fingerprint) on a temp file before atomic install.
    - `40_alert_webhook` must require HTTP `^2[0-9][0-9]$` AND interactive
@@ -78,7 +78,7 @@ tests execute instead of skipping):
 # 1. Verify file manifest
 sha256sum -c SHA256SUMS
 
-# 2. Run the full 5-module, 167-assertion test suite
+# 2. Run the full 5-module, 172-assertion test suite
 ./tests/run_all.sh
 
 # 3. Optional static analysis (if shellcheck is installed)
