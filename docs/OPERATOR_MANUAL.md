@@ -1,4 +1,4 @@
-# Debian 13 VPS Hardening v4.4.0 -- Operator Manual
+# Debian 13 VPS Hardening v4.4.1 -- Operator Manual
 
 A step-by-step, beginner-friendly guide to hardening a fresh **Debian 13
 "Trixie" (`x86_64`) KVM VPS** using `harden.sh`.
@@ -57,13 +57,22 @@ Expected output:
 - `6.12.*+deb13-amd64` or `6.12.*+deb13-cloud-amd64`
 - `KERNEL_OK`
 
-Now download the latest Release tarball and detached `.sha256` checksum from
-GitHub directly onto the VPS (replace `<OWNER>` and `<TAG>`, for example
-`v4.4.0`; alternatively you may `git clone` the repository):
+Minimal Debian 13 cloud images may not include `curl`. Install and verify it
+first:
 
 ```bash
-cd /root
-TAG="v4.4.0"
+apt update && apt install -y curl
+curl --version
+```
+
+Now download the latest Release tarball and detached `.sha256` checksum directly
+into `/opt` so both `root` (Batch 00) and your new `<admin_user>` (Batch 10+)
+share one directory without moving files later (replace `<OWNER>` and `<TAG>`,
+for example `v4.4.1`; alternatively you may `git clone` into `/opt/vps-hardening`):
+
+```bash
+cd /opt
+TAG="v4.4.1"
 BASE="https://github.com/<OWNER>/vps-hardening/releases/download/${TAG}"
 
 # Download the clean release tarball and its external SHA-256 checksum
@@ -73,9 +82,11 @@ curl -fsSLO "${BASE}/vps-hardening-${TAG}.sha256"
 # Verify the archive checksum BEFORE extracting
 grep '\.tar\.gz$' "vps-hardening-${TAG}.sha256" | sha256sum -c -
 
-# Extract and enter the repository directory
+# Extract into /opt/vps-hardening and ensure shared read/execute access
+# (a+rX grants execute only on directories and existing 0755 .sh scripts)
 tar -xzf "vps-hardening-${TAG}.tar.gz"
-cd vps-hardening
+chmod -R a+rX /opt/vps-hardening
+cd /opt/vps-hardening
 
 # 1. Verify every internal file matches SHA256SUMS (all files must print OK)
 sha256sum -c SHA256SUMS
@@ -151,19 +162,21 @@ Follow the prompts carefully:
 
 ---
 
-## Step 3: Switch to Your Admin User (and Copy the Script Folder)
+## Step 3: Check Reboot Requirement and Switch to Your Admin User
 
-Batch 00 is now complete. Move the `vps-hardening` folder so your new admin user
-owns it (since `/root` is root-only), and optionally reboot if Batch 00 warned
-that `/var/run/reboot-required` exists:
+Batch 00 is now complete. Because the toolkit lives in `/opt/vps-hardening`
+with shared read/execute permissions, you do not need to copy it into
+`/home/<admin_user>`.
+
+Batch 00 automatically prints `NEED REBOOT` or `NO REBOOT NEEDED` at the end of
+its run. You can also verify manually at any time:
 
 ```bash
-# Still in your root terminal (or via sudo in your new admin terminal):
-sudo cp -a /root/vps-hardening /home/<admin_user>/vps-hardening
-sudo chown -R <admin_user>:<admin_user> /home/<admin_user>/vps-hardening
+test -f /var/run/reboot-required && echo "NEED REBOOT" || echo "NO REBOOT NEEDED"
 ```
 
-If Batch 00 printed `Kernel or core library upgraded (/var/run/reboot-required exists)`:
+If it prints `NEED REBOOT`, reboot before continuing to Batch 10+:
+
 ```bash
 sudo reboot
 ```
@@ -171,7 +184,7 @@ sudo reboot
 Reconnect via SSH as `<admin_user>`:
 ```bash
 ssh -i ~/.ssh/id_ed25519_vps <admin_user>@<VPS_IP>
-cd ~/vps-hardening
+cd /opt/vps-hardening
 sudo ./harden.sh status
 ```
 
@@ -252,7 +265,7 @@ Reconnect after the VPS comes back online, and **wait 10 to 15 minutes** so
 Then run strict verification:
 
 ```bash
-cd ~/vps-hardening
+cd /opt/vps-hardening
 sudo ./harden.sh verify --strict
 ```
 

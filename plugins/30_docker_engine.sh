@@ -12,7 +12,7 @@ source "${SCRIPT_DIR}/lib/common.sh"
 PLUGIN_ID="30_docker_engine"
 PLUGIN_BATCH="30"
 PLUGIN_CRITICALITY="required"
-PLUGIN_DESCRIPTION="Docker Engine >=29.3.1 (GPG fpr verified, 29.x pin) and hardened daemon.json"
+PLUGIN_DESCRIPTION="Docker Engine >=29.10.2 (GPG fpr verified, 29.x pin) and hardened daemon.json"
 
 cmd_meta() {
   cat <<EOF
@@ -138,8 +138,8 @@ EOF
   local installed_ver
   installed_ver="$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)"
   info "Docker server version: ${installed_ver}"
-  if ! dpkg --compare-versions "$installed_ver" ge "29.3.1" 2>/dev/null; then
-    err "Docker server version '${installed_ver}' is below required baseline >= 29.3.1."
+  if ! dpkg --compare-versions "$installed_ver" ge "29.10.2" 2>/dev/null; then
+    err "Docker server version '${installed_ver}' is below required baseline >= 29.10.2."
     exit 1
   fi
   if [[ "${HARDEN_PIN_DOCKER_29:-1}" -eq 1 && ! "$installed_ver" =~ ^29\. ]]; then
@@ -174,8 +174,8 @@ cmd_verify() {
       if ! grep -q 'apparmor' <<< "$dsec"; then
         status="FAIL"; notes+=("live-apparmor-not-active")
       fi
-      if ! dpkg --compare-versions "$dver" ge "29.3.1" 2>/dev/null; then
-        status="FAIL"; notes+=("docker-ver<29.3.1:${dver}")
+      if ! dpkg --compare-versions "$dver" ge "29.10.2" 2>/dev/null; then
+        status="FAIL"; notes+=("docker-ver<29.10.2:${dver}")
       elif [[ -f /etc/apt/preferences.d/docker-major-pin && ! "$dver" =~ ^29\. ]]; then
         if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
         notes+=("docker-ver!=29.x:${dver}")

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/list.sh (v4.4.0) - List discovered plugins and metadata (lockless, zero writes)
+# commands/list.sh (v4.4.1) - List discovered plugins and metadata (lockless, zero writes)
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 

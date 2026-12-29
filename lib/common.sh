@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.4.0)
+# lib/common.sh - Shared pure-ASCII utilities for VPS Hardening System (v4.4.1)
 # ==============================================================================
 
 # Guard against double-sourcing
 [[ -n "${_VPS_HARDEN_COMMON_LOADED:-}" ]] && return 0
 _VPS_HARDEN_COMMON_LOADED=1
 
-HARDEN_VERSION="v4.4.0"
+HARDEN_VERSION="v4.4.1"
 
 # Pure ASCII logging helpers
 info() { printf '[INFO] %s\n' "$*"; }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/apply.sh (v4.4.0) - Batch-ordered plugin execution engine with flock, state, and signal traps
+# commands/apply.sh (v4.4.1) - Batch-ordered plugin execution engine with flock, state, and signal traps
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 
@@ -80,7 +80,12 @@ on_apply_exit() {
 print_batch00_handoff() {
   printf '\n'
   warn "Batch 00 (root bootstrap & SSH hardening) is complete."
-  warn "Recommended next step: verify SSH login as your new admin user in a second terminal, reboot if kernel was upgraded, then run: sudo ./harden.sh apply"
+  if [[ -f /var/run/reboot-required ]]; then
+    warn "NEED REBOOT: /var/run/reboot-required exists. Run 'sudo reboot' before Batch 10+."
+  else
+    info "NO REBOOT NEEDED: /var/run/reboot-required is absent."
+  fi
+  warn "Recommended next step: verify SSH login as your new admin user in a second terminal, reboot if required above, then run: cd /opt/vps-hardening && sudo ./harden.sh apply"
 }
 
 cmd_apply() {

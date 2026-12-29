@@ -1,7 +1,7 @@
-# Debian 13 VPS Hardening System -- Architecture & Contract Specification (v4.4.0)
+# Debian 13 VPS Hardening System -- Architecture & Contract Specification (v4.4.1)
 
 This document is the authoritative design and contract reference for the
-**v4.4.0 plugin-based architecture**, intended for maintainers, operators, and
+**v4.4.1 plugin-based architecture**, intended for maintainers, operators, and
 independent audit agents. Since `v4.3.1`, offline/cloud backup tooling has been
 decoupled into a separate repository; this repository focuses exclusively on
 host security hardening and auditable verification.
@@ -66,7 +66,7 @@ vps-hardening/
   docs/
     OPERATOR_MANUAL.md            # Step-by-step beginner operator manual
     ARCHITECTURE.md               # This specification
-  tests/                          # Non-destructive test suite (5 modules, 172 assertions)
+  tests/                          # Non-destructive test suite (5 modules, 173 assertions)
     run_all.sh
     01_static_and_contract.sh
     02_orchestrator_and_locking.sh
@@ -219,12 +219,12 @@ Every executable `.sh` under `plugins/` must implement 3 subcommands:
 
 ## 8. Audit & Test Scope Boundaries
 
-1. **Automated Regression Invariants (`tests/run_all.sh`: 5 modules, 172 assertions)**:
+1. **Automated Regression Invariants (`tests/run_all.sh`: 5 modules, 173 assertions)**:
    Static syntax/LF/ASCII/`0755`/thin-orchestrator/backup-decoupling checks;
    orchestrator batching, `flock`, fail-closed `status`, and `--force`; `verify`
    strict promotions and `system_posture` AppArmor gating; `sanitize_stream`,
    PTY `script(1)`, `setsid` no-CTTY fallback, and `SIGTERM` handling; and
-   v4.1.0--v4.4.0 regression vectors.
+   v4.1.0--v4.4.1 regression vectors.
 2. **Explicitly Out of Scope**:
    Offline/cloud backup tooling (separate repository), non-Debian 13 distros or
    non-official kernels, external Windows/PowerShell host wrappers, and
@@ -232,7 +232,7 @@ Every executable `.sh` under `plugins/` must implement 3 subcommands:
 
 ---
 
-## 9. `bundle` Deep-Audit Rubric (v4.4.0)
+## 9. `bundle` Deep-Audit Rubric (v4.4.1)
 
 | `DEEP_AUDIT_OVERALL` | Trigger Condition | Default Exit Code | `--allow-degraded` Exit Code |
 | :--- | :--- | :---: | :---: |

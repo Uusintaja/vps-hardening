@@ -1,5 +1,37 @@
 # Changelog -- Debian 13 VPS Hardening System
 
+## v4.4.1 (Docker 29.10.2 Baseline, Batch 00 Reboot Check, /opt Install Flow & Test Isolation)
+
+Maintenance hardening and operator-UX release based on `9cce3ea` (zero `.github/*`
+modifications; all runtime scripts and docs remain 100% English + pure ASCII LF):
+
+- **Docker Engine Minimum Baseline Raised (`plugins/30_docker_engine.sh`)**:
+  Raised the required Docker Engine floor from `>= 29.3.1` to `>= 29.10.2` in
+  both `cmd_apply` and `cmd_verify` (`docker-ver<29.10.2:<ver>`) to cover 2026
+  `AF_ALG`/containerd/BuildKit security patches while retaining the `5:29.*` pin.
+- **Automatic Batch 00 Reboot-Required Indicator (`commands/apply.sh`)**:
+  `print_batch00_handoff()` now checks `/var/run/reboot-required` directly and
+  prints an explicit `NEED REBOOT` warning or `NO REBOOT NEEDED` info line,
+  alongside the `/opt/vps-hardening` continuation command.
+- **Streamlined Operator Manual Flow (`docs/OPERATOR_MANUAL.md`)**:
+  Added an explicit `apt update && apt install -y curl` + `curl --version`
+  preflight before downloading releases, moved the recommended extraction path
+  from `/root` to `/opt/vps-hardening` with `chmod -R a+rX /opt/vps-hardening`
+  (eliminating the post-Batch-00 copy to `/home/<admin_user>` while preserving
+  `0644` permissions on non-script files), and restored the explicit
+  `test -f /var/run/reboot-required` check command in Step 3.
+- **Non-Destructive Test Isolation & Dynamic Version Check (`tests/06_v410_regressions.sh`)**:
+  - Test 22 now isolates `/etc/nftables.conf`, `/etc/systemd/system/nftables.service.d`,
+    `/run/systemd/system`, and a stub `systemctl` inside `${TMP}/nft_test`,
+    guaranteeing zero real filesystem writes or `daemon-reload` when running
+    `./tests/run_all.sh` as `root` on a systemd VPS.
+  - Test 25 now reads `HARDEN_VERSION` dynamically from `lib/common.sh` and
+    validates `harden.sh`, `commands/*.sh`, and present top-level docs
+    (`README.md`, `CHANGELOG.md`) safely across full clones, minimal `tar.gz`,
+    and human `zip` bundles.
+  - Added Test 26 verifying Docker `>= 29.10.2` floor enforcement and Batch 00
+    `/var/run/reboot-required` handoff detection (total: 5 modules, 173 assertions).
+
 ## v4.4.0 (Docker-Safe nftables, Guarded Skip, DNS Resilience & Journald Retention)
 
 Targeted OS-baseline hardening release driven by real-host simulation and

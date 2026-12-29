@@ -629,21 +629,38 @@ fi
 
 # 22. v4.4.0: 10_nftables guard (externally-managed marker + dport 443 -> rc=75), Docker-safe ExecStop drop-in,
 #     IP options drop before established/related, and standalone SMTP 25 + high-risk egress port rejection
-mkdir -p "${TMP}/nft_test/plugins"
+#     (isolate /etc/nftables.conf, /etc/systemd/system/nftables.service.d, /run/systemd/system, and systemctl
+#      into ${TMP} so root+systemd hosts never receive real filesystem writes or daemon-reload)
+mkdir -p "${TMP}/nft_test/plugins" "${TMP}/nft_test/bin" "${TMP}/nft_test/run_systemd"
 ln -s "${ROOT_DIR}/lib" "${TMP}/nft_test/lib"
-sed "s|/etc/nftables.conf|${TMP}/nft_test/nftables.conf|g" "${ROOT_DIR}/plugins/10_nftables.sh" > "${TMP}/nft_test/plugins/10_nftables_copy.sh"
+cat <<'EOF' > "${TMP}/nft_test/bin/systemctl"
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod 0755 "${TMP}/nft_test/bin/systemctl"
+sed -e "s|/etc/nftables.conf|${TMP}/nft_test/nftables.conf|g" \
+    -e "s|/etc/systemd/system/nftables.service.d|${TMP}/nft_test/nftables.service.d|g" \
+    -e "s|/run/systemd/system|${TMP}/nft_test/run_systemd|g" \
+    "${ROOT_DIR}/plugins/10_nftables.sh" > "${TMP}/nft_test/plugins/10_nftables_copy.sh"
 chmod 0755 "${TMP}/nft_test/plugins/10_nftables_copy.sh"
 printf '# vps-hardening:externally-managed\ntable inet host_fw {}\n' > "${TMP}/nft_test/nftables.conf"
 set +e
-"${TMP}/nft_test/plugins/10_nftables_copy.sh" apply >"${TMP}/nft_test/marker.out" 2>&1
+PATH="${TMP}/nft_test/bin:${PATH}" "${TMP}/nft_test/plugins/10_nftables_copy.sh" apply >"${TMP}/nft_test/marker.out" 2>&1
 rc_nft_marker=$?
 printf 'table inet host_fw { chain input { tcp dport 443 accept; } }\n' > "${TMP}/nft_test/nftables.conf"
-"${TMP}/nft_test/plugins/10_nftables_copy.sh" apply >"${TMP}/nft_test/p443.out" 2>&1
+PATH="${TMP}/nft_test/bin:${PATH}" "${TMP}/nft_test/plugins/10_nftables_copy.sh" apply >"${TMP}/nft_test/p443.out" 2>&1
 rc_nft_443=$?
 set -e
 hdr_line="$(grep -n 'ip protocol tcp ip hdrlength > 5 counter drop' "${ROOT_DIR}/plugins/10_nftables.sh" | head -n1 | cut -d: -f1)"
 est_line="$(grep -n 'ct state established,related accept' "${ROOT_DIR}/plugins/10_nftables.sh" | tail -n1 | cut -d: -f1)"
-if [[ "$rc_nft_marker" -eq 75 && "$rc_nft_443" -eq 75 ]] \
+dropin_guard_ok=1
+if [[ "${EUID}" -eq 0 ]]; then
+  if [[ ! -f "${TMP}/nft_test/nftables.service.d/no-flush-all.conf" ]] \
+     || ! grep -q '^ExecStop=-/usr/sbin/nft delete table inet host_fw$' "${TMP}/nft_test/nftables.service.d/no-flush-all.conf"; then
+    dropin_guard_ok=0
+  fi
+fi
+if [[ "$rc_nft_marker" -eq 75 && "$rc_nft_443" -eq 75 && "$dropin_guard_ok" -eq 1 ]] \
    && [[ -n "$hdr_line" && -n "$est_line" ]] && (( hdr_line < est_line )) \
    && grep -q 'no-flush-all.conf' "${ROOT_DIR}/plugins/10_nftables.sh" \
    && grep -q 'ExecStop=-/usr/sbin/nft delete table inet host_fw' "${ROOT_DIR}/plugins/10_nftables.sh" \
@@ -651,9 +668,9 @@ if [[ "$rc_nft_marker" -eq 75 && "$rc_nft_443" -eq 75 ]] \
    && grep -q 'missing:nftables-no-flush-dropin' "${ROOT_DIR}/plugins/10_nftables.sh" \
    && grep -q 'tcp dport { 465, 587, 135, 137-139, 445 } reject' "${ROOT_DIR}/plugins/10_nftables.sh" \
    && grep -q '^[[:space:]]*tcp dport 25 reject$' "${ROOT_DIR}/plugins/10_nftables.sh"; then
-  pass "v4.4.0 10_nftables guard rc=75, Docker-safe ExecStop drop-in, IP options drop, and egress rejects verified"
+  pass "v4.4.0 10_nftables guard rc=75 (isolated), Docker-safe ExecStop drop-in, IP options drop, and egress rejects verified"
 else
-  fail "v4.4.0 10_nftables guard/hardening failed: marker_rc=${rc_nft_marker} p443_rc=${rc_nft_443} hdr=${hdr_line} est=${est_line}"
+  fail "v4.4.0 10_nftables guard/hardening failed: marker_rc=${rc_nft_marker} p443_rc=${rc_nft_443} dropin_ok=${dropin_guard_ok} hdr=${hdr_line} est=${est_line}"
 fi
 
 # 23. v4.4.0: 20_unbound_dot RFC 8767 serve-expired directives & private/RFC1918 DoT upstream DEGRADED check
@@ -704,14 +721,34 @@ else
   fail "v4.4.0 30_unattended_upgrades check failed: rc_jr_inv=${rc_jr_inv}"
 fi
 
-# 25. v4.4.0: version consistency across runtime and top-level metadata
-if grep -q '^HARDEN_VERSION="v4.4.0"$' "${ROOT_DIR}/lib/common.sh" \
-   && grep -q '(v4.4.0)' "${ROOT_DIR}/harden.sh" \
-   && { [[ ! -f "${ROOT_DIR}/README.md" ]] || grep -q '^# Debian 13 (Trixie) VPS Hardening System (v4.4.0)$' "${ROOT_DIR}/README.md"; } \
-   && { [[ ! -f "${ROOT_DIR}/CHANGELOG.md" ]] || grep -q '^## v4.4.0 ' "${ROOT_DIR}/CHANGELOG.md"; }; then
-  pass "v4.4.0 version consistency verified across runtime and documentation"
+# 25. Dynamic version consistency across runtime and optional top-level docs (tar.gz/zip/repo safe)
+harden_ver="$(awk -F'"' '/^HARDEN_VERSION="v[0-9]+\.[0-9]+\.[0-9]+"$/{print $2; exit}' "${ROOT_DIR}/lib/common.sh")"
+cmd_ver_ok=1
+for _cf in "${ROOT_DIR}"/commands/*.sh; do
+  if ! grep -Fq "(${harden_ver})" "$_cf"; then
+    cmd_ver_ok=0
+    break
+  fi
+done
+if [[ -n "$harden_ver" && "$cmd_ver_ok" -eq 1 ]] \
+   && grep -Fq "(${harden_ver})" "${ROOT_DIR}/harden.sh" \
+   && { [[ ! -f "${ROOT_DIR}/README.md" ]] || grep -Fxq "# Debian 13 (Trixie) VPS Hardening System (${harden_ver})" "${ROOT_DIR}/README.md"; } \
+   && { [[ ! -f "${ROOT_DIR}/CHANGELOG.md" ]] || grep -Eq "^## ${harden_ver//./\\.} " "${ROOT_DIR}/CHANGELOG.md"; }; then
+  pass "version consistency (${harden_ver}) verified across runtime and present documentation"
 else
-  fail "v4.4.0 version consistency check failed"
+  fail "version consistency check failed: harden_ver=${harden_ver:-empty} cmd_ver_ok=${cmd_ver_ok}"
+fi
+
+# 26. v4.4.1: Docker >= 29.10.2 baseline floor and Batch 00 automatic /var/run/reboot-required handoff check
+if grep -q 'ge "29.10.2"' "${ROOT_DIR}/plugins/30_docker_engine.sh" \
+   && grep -q 'docker-ver<29.10.2:' "${ROOT_DIR}/plugins/30_docker_engine.sh" \
+   && ! grep -q '29.3.1' "${ROOT_DIR}/plugins/30_docker_engine.sh" \
+   && grep -q '/var/run/reboot-required' "${ROOT_DIR}/commands/apply.sh" \
+   && grep -q 'NEED REBOOT:' "${ROOT_DIR}/commands/apply.sh" \
+   && grep -q 'NO REBOOT NEEDED:' "${ROOT_DIR}/commands/apply.sh"; then
+  pass "v4.4.1 Docker >= 29.10.2 floor and Batch 00 automatic reboot-required handoff verified"
+else
+  fail "v4.4.1 Docker floor or Batch 00 reboot-required handoff check failed"
 fi
 
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
