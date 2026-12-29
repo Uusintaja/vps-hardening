@@ -696,7 +696,7 @@ HARDEN_ALLOW_LAB_DOT=1 "${TMP}/ub_test/plugins/20_unbound_copy.sh" verify "${TMP
 rc_ub_allow=$?
 set -e
 if grep -q 'serve-expired: yes' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
-   && grep -q 'serve-expired-ttl: 86400' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
+   && grep -q 'serve-expired-ttl: 259200' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
    && grep -q 'serve-expired-client-timeout: 1800' "${ROOT_DIR}/plugins/20_unbound_dot.sh" \
    && grep -q 'lab-private-dot-upstream' "${TMP}/ub_test/detail_priv.txt" \
    && ! grep -q 'lab-private-dot-upstream' "${TMP}/ub_test/detail_allow.txt"; then
@@ -749,6 +749,137 @@ if grep -q 'ge "29.10.2"' "${ROOT_DIR}/plugins/30_docker_engine.sh" \
   pass "v4.4.1 Docker >= 29.10.2 floor and Batch 00 automatic reboot-required handoff verified"
 else
   fail "v4.4.1 Docker floor or Batch 00 reboot-required handoff check failed"
+fi
+
+
+# 27. v4.4.2: Webhook IPv4 pinning, redaction, 0700 state dir, bundle cursor drain, lock gating & ssh-auth-watch tests
+mkdir -p "${TMP}/wh442/bin"
+awk "/^  cat <<'EOF' > \/usr\/local\/sbin\/ssh-auth-watch\.sh/{flag=1;next} /^EOF/{if(flag){flag=0;exit}} flag" \
+  "${ROOT_DIR}/plugins/40_alert_webhook.sh" > "${TMP}/wh442/ssh-auth-watch.sh"
+chmod 0755 "${TMP}/wh442/ssh-auth-watch.sh"
+bash -n "${TMP}/wh442/ssh-auth-watch.sh"
+cat <<'EOF' > "${TMP}/wh442/mock-notify.sh"
+#!/usr/bin/env bash
+printf '%s | %s\n' "$1" "$2" >> "${MOCK_NOTIFY_LOG}"
+EOF
+chmod 0755 "${TMP}/wh442/mock-notify.sh"
+# Deterministic journalctl stub modelling --cursor-file seeding (-n 0) vs full drain/read
+cat <<'EOF' > "${TMP}/wh442/bin/journalctl"
+#!/usr/bin/env bash
+set -euo pipefail
+cfile=""
+nval=""
+while (( $# > 0 )); do
+  case "$1" in
+    --cursor-file=*) cfile="${1#*=}"; shift ;;
+    -n) nval="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[[ -n "$cfile" ]] || exit 0
+if [[ ! -f "$cfile" ]]; then
+  printf 'cursor=0\n' > "$cfile"
+  exit 0
+fi
+if [[ "$nval" == "0" ]]; then
+  printf 'cursor=partial\n' > "$cfile"
+  exit 0
+fi
+printf 'cursor=tail\n' > "$cfile"
+printf 'Failed publickey for opsadmin from 127.0.0.1 port 53333 ssh2\n'
+EOF
+chmod 0755 "${TMP}/wh442/bin/journalctl"
+curl4_cnt="$(grep -c '/usr/bin/curl -4 -fsSg --max-time 15 --config - -X POST' "${ROOT_DIR}/plugins/40_alert_webhook.sh")"
+# (a) Normal login & disconnect -> 0 alerts
+cat <<'EOF' > "${TMP}/wh442/normal.log"
+Accepted publickey for opsadmin from 127.0.0.1 port 51234 ssh2: ED25519 SHA256:abc
+Disconnected from user opsadmin 127.0.0.1 port 51234
+EOF
+: > "${TMP}/wh442/notify_normal.log"
+MOCK_NOTIFY_LOG="${TMP}/wh442/notify_normal.log" \
+  VPS_NOTIFY_BIN="${TMP}/wh442/mock-notify.sh" \
+  SSH_AUTH_WATCH_AUDIT_LOCK="${TMP}/wh442/no-lock" \
+  SSH_AUTH_WATCH_INPUT_FILE="${TMP}/wh442/normal.log" \
+  SSH_AUTH_WATCH_STATE_FILE="${TMP}/wh442/state_norm.env" \
+  "${TMP}/wh442/ssh-auth-watch.sh"
+# (b) Anomaly events -> 1 aggregated redacted alert (no opsadmin, no MySecretTypo123, no 127.0.0.1)
+cat <<'EOF' > "${TMP}/wh442/anom.log"
+Failed publickey for opsadmin from 127.0.0.1 port 52222 ssh2
+Invalid user MySecretTypo123 from 127.0.0.1 port 52223
+Did not receive identification string from 127.0.0.1 port 52224
+EOF
+: > "${TMP}/wh442/notify_anom.log"
+MOCK_NOTIFY_LOG="${TMP}/wh442/notify_anom.log" \
+  VPS_NOTIFY_BIN="${TMP}/wh442/mock-notify.sh" \
+  SSH_AUTH_WATCH_AUDIT_LOCK="${TMP}/wh442/no-lock" \
+  SSH_AUTH_WATCH_INPUT_FILE="${TMP}/wh442/anom.log" \
+  SSH_AUTH_WATCH_STATE_FILE="${TMP}/wh442/state_anom.env" \
+  HARDEN_SSH_ALERT_COOLDOWN=300 \
+  "${TMP}/wh442/ssh-auth-watch.sh"
+# (c) Immediate replay inside 300s cooldown -> suppressed, SUPPRESSED_TOTAL=3
+MOCK_NOTIFY_LOG="${TMP}/wh442/notify_anom.log" \
+  VPS_NOTIFY_BIN="${TMP}/wh442/mock-notify.sh" \
+  SSH_AUTH_WATCH_AUDIT_LOCK="${TMP}/wh442/no-lock" \
+  SSH_AUTH_WATCH_INPUT_FILE="${TMP}/wh442/anom.log" \
+  SSH_AUTH_WATCH_STATE_FILE="${TMP}/wh442/state_anom.env" \
+  HARDEN_SSH_ALERT_COOLDOWN=300 \
+  "${TMP}/wh442/ssh-auth-watch.sh"
+# (d) Active audit lock (live PID) suppresses alert; stale lock (dead PID) does not block alert
+printf '%s\n' "$$" > "${TMP}/wh442/live.lock"
+: > "${TMP}/wh442/notify_lock.log"
+MOCK_NOTIFY_LOG="${TMP}/wh442/notify_lock.log" \
+  VPS_NOTIFY_BIN="${TMP}/wh442/mock-notify.sh" \
+  SSH_AUTH_WATCH_AUDIT_LOCK="${TMP}/wh442/live.lock" \
+  SSH_AUTH_WATCH_INPUT_FILE="${TMP}/wh442/anom.log" \
+  SSH_AUTH_WATCH_STATE_FILE="${TMP}/wh442/state_lock.env" \
+  "${TMP}/wh442/ssh-auth-watch.sh"
+live_lock_lines="$(wc -l < "${TMP}/wh442/notify_lock.log" | tr -d ' ')"
+printf '999999\n' > "${TMP}/wh442/stale.lock"
+MOCK_NOTIFY_LOG="${TMP}/wh442/notify_lock.log" \
+  VPS_NOTIFY_BIN="${TMP}/wh442/mock-notify.sh" \
+  SSH_AUTH_WATCH_AUDIT_LOCK="${TMP}/wh442/stale.lock" \
+  SSH_AUTH_WATCH_INPUT_FILE="${TMP}/wh442/anom.log" \
+  SSH_AUTH_WATCH_STATE_FILE="${TMP}/wh442/state_lock.env" \
+  "${TMP}/wh442/ssh-auth-watch.sh"
+stale_lock_lines="$(wc -l < "${TMP}/wh442/notify_lock.log" | tr -d ' ')"
+# (e) Production journalctl cursor path: creates cursor dir 0700, seeds on run 1 (0 alerts), alerts on run 2
+: > "${TMP}/wh442/notify_jctl.log"
+PATH="${TMP}/wh442/bin:${PATH}" MOCK_NOTIFY_LOG="${TMP}/wh442/notify_jctl.log" \
+  VPS_NOTIFY_BIN="${TMP}/wh442/mock-notify.sh" \
+  SSH_AUTH_WATCH_AUDIT_LOCK="${TMP}/wh442/no-lock" \
+  SSH_AUTH_WATCH_CURSOR_FILE="${TMP}/wh442/cdir/watch.cursor" \
+  SSH_AUTH_WATCH_STATE_FILE="${TMP}/wh442/state_jctl.env" \
+  "${TMP}/wh442/ssh-auth-watch.sh"
+jctl_run1_lines="$(wc -l < "${TMP}/wh442/notify_jctl.log" | tr -d ' ')"
+cdir_mode="$(stat -c '%a' "${TMP}/wh442/cdir" 2>/dev/null || echo missing)"
+PATH="${TMP}/wh442/bin:${PATH}" MOCK_NOTIFY_LOG="${TMP}/wh442/notify_jctl.log" \
+  VPS_NOTIFY_BIN="${TMP}/wh442/mock-notify.sh" \
+  SSH_AUTH_WATCH_AUDIT_LOCK="${TMP}/wh442/no-lock" \
+  SSH_AUTH_WATCH_CURSOR_FILE="${TMP}/wh442/cdir/watch.cursor" \
+  SSH_AUTH_WATCH_STATE_FILE="${TMP}/wh442/state_jctl.env" \
+  "${TMP}/wh442/ssh-auth-watch.sh"
+jctl_run2_lines="$(wc -l < "${TMP}/wh442/notify_jctl.log" | tr -d ' ')"
+norm_lines="$(wc -l < "${TMP}/wh442/notify_normal.log" | tr -d ' ')"
+anom_lines="$(wc -l < "${TMP}/wh442/notify_anom.log" | tr -d ' ')"
+if [[ "$curl4_cnt" -eq 4 ]] \
+   && ! grep -q '\${PAM_USER}' "${ROOT_DIR}/plugins/40_alert_webhook.sh" \
+   && grep -q 'acct=admin' "${ROOT_DIR}/plugins/40_alert_webhook.sh" \
+   && grep -q 'install -d -m 0700 /var/lib/vps-hardening' "${ROOT_DIR}/plugins/40_alert_webhook.sh" \
+   && ! grep -q 'install -d -m 0755 /var/lib/vps-hardening' "${ROOT_DIR}/plugins/40_alert_webhook.sh" \
+   && grep -q 'install -d -m 0700 "$CURSOR_DIR"' "${ROOT_DIR}/plugins/40_alert_webhook.sh" \
+   && ! grep -q 'mkdir -p "$CURSOR_DIR"' "${ROOT_DIR}/plugins/40_alert_webhook.sh" \
+   && grep -q 'vps-harden-ssh-audit.lock' "${ROOT_DIR}/commands/bundle.sh" \
+   && grep -q 'journalctl -u ssh.service --cursor-file=/var/lib/vps-hardening/ssh-auth-watch.cursor -o cat --no-pager' "${ROOT_DIR}/commands/bundle.sh" \
+   && ! grep -q 'journalctl -u ssh.service -n 0 --cursor-file=/var/lib/vps-hardening/ssh-auth-watch.cursor' "${ROOT_DIR}/commands/bundle.sh" \
+   && [[ "$norm_lines" -eq 0 && "$anom_lines" -eq 1 ]] \
+   && [[ "$live_lock_lines" -eq 0 && "$stale_lock_lines" -eq 1 ]] \
+   && [[ "$cdir_mode" == "700" && "$jctl_run1_lines" -eq 0 && "$jctl_run2_lines" -eq 1 ]] \
+   && grep -q 'events=3 auth_fail=1 invalid_user=1 preauth_probe=1' "${TMP}/wh442/notify_anom.log" \
+   && ! grep -Eq '(opsadmin|MySecretTypo123|127\.0\.0\.1)' "${TMP}/wh442/notify_anom.log" \
+   && grep -q '^SUPPRESSED_TOTAL=3$' "${TMP}/wh442/state_anom.env"; then
+  pass "v4.4.2 webhook IPv4 pinning, redaction, 0700 dir, cursor drain, lock gating, and cooldown verified"
+else
+  fail "v4.4.2 webhook/ssh-auth-watch failed: curl4=${curl4_cnt} norm=${norm_lines} anom=${anom_lines} lock=${live_lock_lines}/${stale_lock_lines} jctl=${cdir_mode}/${jctl_run1_lines}/${jctl_run2_lines}"
 fi
 
 printf '  Result: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

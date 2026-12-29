@@ -182,7 +182,7 @@ server:
     cache-max-ttl: 86400
     prefetch: yes
     serve-expired: yes
-    serve-expired-ttl: 86400
+    serve-expired-ttl: 259200
     serve-expired-client-timeout: 1800
 
     verbosity: 0

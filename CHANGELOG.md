@@ -1,5 +1,55 @@
 # Changelog -- Debian 13 VPS Hardening System
 
+## v4.4.2 (SSH Auth Anomaly Watcher, IPv4-Pinned Webhook & 3-Day Unbound Resilience)
+
+Security hardening release driven by Test2 external audit arbitration on top of
+`05a0557` (keeps exact 12-plugin count, zero `.github/*` modifications, 100%
+English + pure ASCII LF):
+
+- **Unbound RFC 8767 Resilience Extended (`plugins/20_unbound_dot.sh`)**:
+  Extended `serve-expired-ttl` from `86400` (1 day) to `259200` (3 days) so
+  low-frequency admin hosts do not evict cached records between sessions.
+- **Webhook IPv4 Pinning, Identity Redaction & Timing Jitter (`plugins/40_alert_webhook.sh`)**:
+  - Pinned all 4 `curl` branches (`ntfy`, `telegram`, `gotify`, `bark`) in
+    `/usr/local/sbin/vps-notify.sh` with `-4` to avoid dual-stack IPv6 leaks
+    under root UID.
+  - Redacted `${PAM_USER}` to `acct=admin` in `/usr/local/sbin/ssh-login-notify.sh`
+    and added non-blocking random delay (`HARDEN_SSH_NOTIFY_JITTER_MAX`, default
+    `20`, effective `5-24s` delay via `(RANDOM % jmax) + 5`; `0` disables delay)
+    inside `systemd-run --no-block`. Both `HARDEN_SSH_NOTIFY_JITTER_MAX` and
+    `HARDEN_SSH_ALERT_COOLDOWN` can be persisted in `/etc/alert-webhook.env`
+    (sourced only when verified `600:root:root`; explicit process env overrides
+    still take precedence).
+- **Out-of-Band SSH Auth Failure & Preauth Probe Watcher (`plugins/40_alert_webhook.sh`, `commands/bundle.sh`)**:
+  - Added `/usr/local/sbin/ssh-auth-watch.sh` (`0700 root:root`) and
+    `harden-ssh-auth-watch.{service,timer}` (`OnBootSec=2min`,
+    `OnUnitActiveSec=5min`) inside the existing `40_alert_webhook` plugin without
+    touching `/etc/pam.d/sshd` `auth` or whitelisting `127.0.0.1` / `::1`.
+  - Preserves `/var/lib/vps-hardening` at strict `0700` (`install -d -m 0700`
+    in both plugin setup and the watcher's cursor-directory helper).
+  - Emits pure-ASCII aggregated counts (`auth_fail`, `invalid_user`,
+    `preauth_probe`) with zero raw usernames/IPs, at-most-once cursor delivery
+    semantics, and a `300s` cooldown window (`HARDEN_SSH_ALERT_COOLDOWN`).
+  - `commands/bundle.sh` writes its PID into `/run/vps-harden-ssh-audit.lock`
+    around `ssh-audit -n 127.0.0.1` (the watcher ignores stale locks whose PID
+    is no longer alive), waits `1s` for async journald flush, and drains all
+    pending `ssh.service` entries through the cursor (`--cursor-file` without
+    `-n 0`) before removing the lock so operator self-tests do not trigger false
+    alarms.
+  - `cmd_verify()` enforces `700:root:root` / existence for `ssh-auth-watch.sh`,
+    `curl -4` pinning (`notify-not-ipv4-pinned`), and timer enabled/active state.
+- **Upgrade Note for Existing v4.4.1 Hosts**:
+  Re-apply the two modified plugins (`sudo ./harden.sh apply --only 20_unbound_dot --force`
+  and `sudo ./harden.sh apply --only 40_alert_webhook --force`, which runs the
+  webhook self-test and receipt prompt), then run `sudo ./harden.sh verify`.
+- **Regression Suite Extended (`tests/06_v410_regressions.sh`)**:
+  Updated `serve-expired-ttl: 259200` check and added Test 27 covering Webhook
+  `-4` pinning, `acct=admin` redaction, `0700` state-dir enforcement, `bundle.sh`
+  full cursor drain, active/stale audit lock gating, deterministic `journalctl`
+  cursor seeding & advancement, normal-login zero false positives, redacted
+  aggregated anomaly alerts, and `300s` cooldown suppression (total: 5 modules,
+  174 assertions).
+
 ## v4.4.1 (Docker 29.10.2 Baseline, Batch 00 Reboot Check, /opt Install Flow & Test Isolation)
 
 Maintenance hardening and operator-UX release based on `9cce3ea` (zero `.github/*`

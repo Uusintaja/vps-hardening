@@ -78,7 +78,7 @@ tests execute instead of skipping):
 # 1. Verify file manifest
 sha256sum -c SHA256SUMS
 
-# 2. Run the full 5-module, 173-assertion test suite
+# 2. Run the full 5-module, 174-assertion test suite
 ./tests/run_all.sh
 
 # 3. Optional static analysis (if shellcheck is installed)

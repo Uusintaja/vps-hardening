@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# harden.sh (v4.4.1) - Thin Orchestrator for Plugin-Based VPS Hardening System
+# harden.sh (v4.4.2) - Thin Orchestrator for Plugin-Based VPS Hardening System
 # Pure ASCII English CLI | Subprocess Plugin Isolation | Verify & Agent Bundle
 # ==============================================================================
 set -Eeuo pipefail

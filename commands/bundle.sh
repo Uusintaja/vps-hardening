@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# commands/bundle.sh (v4.4.1) - Agent deep-audit runner and atomic .tar.xz log packager
+# commands/bundle.sh (v4.4.2) - Agent deep-audit runner and atomic .tar.xz log packager
 # Sourced on demand by harden.sh (no execution priority ordering)
 # ==============================================================================
 
@@ -30,7 +30,8 @@ cmd_bundle() {
 
   local _bundle_verify_tmp=""
   local _bundle_tmp_archive=""
-  trap 'rm -f "${_bundle_verify_tmp:-}" "${_bundle_tmp_archive:-}"' RETURN
+  local _ssh_audit_lock=""
+  trap 'rm -f "${_bundle_verify_tmp:-}" "${_bundle_tmp_archive:-}" "${_ssh_audit_lock:-}"' RETURN
 
   if ! command -v tar >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1; then
     err "Both 'tar' and 'xz' (package xz-utils) are required to build a .tar.xz audit bundle."
@@ -83,6 +84,8 @@ cmd_bundle() {
     # 1. ssh-audit 127.0.0.1 (single-pass full capture + rc classification + 1 retry on CONNECTION_ERROR; P1-2/F-05/P3-1)
     if command -v ssh-audit >/dev/null 2>&1; then
       local sa_ver sa_rc=0 sa_raw="${deep_dir}/01_ssh_audit.raw"
+      _ssh_audit_lock="/run/vps-harden-ssh-audit.lock"
+      (umask 077; printf '%s\n' "$$" > "$_ssh_audit_lock") 2>/dev/null || _ssh_audit_lock=""
       sa_ver="$(ssh-audit --version 2>&1 | sanitize_stream | head -n 1 | sed 's/^#[[:space:]]*//' || true)"; sa_ver="${sa_ver:-UNKNOWN}"
       if safe_timeout 25 ssh-audit -n 127.0.0.1 > "$sa_raw" 2>&1; then
         sa_rc=0
@@ -120,6 +123,14 @@ cmd_bundle() {
           sanitize_stream < "$sa_raw"
         } > "${deep_dir}/01_ssh_audit.txt"
       )
+      if [[ -f /var/lib/vps-hardening/ssh-auth-watch.cursor ]] && command -v journalctl >/dev/null 2>&1; then
+        sleep 1
+        journalctl -u ssh.service --cursor-file=/var/lib/vps-hardening/ssh-auth-watch.cursor -o cat --no-pager >/dev/null 2>&1 || true
+      fi
+      if [[ -n "$_ssh_audit_lock" ]]; then
+        rm -f "$_ssh_audit_lock"
+        _ssh_audit_lock=""
+      fi
       rm -f "$sa_raw"
     else
       ssh_audit_rc="skipped"

@@ -1,4 +1,4 @@
-# Debian 13 VPS Hardening v4.4.1 -- Operator Manual
+# Debian 13 VPS Hardening v4.4.2 -- Operator Manual
 
 A step-by-step, beginner-friendly guide to hardening a fresh **Debian 13
 "Trixie" (`x86_64`) KVM VPS** using `harden.sh`.
@@ -68,11 +68,11 @@ curl --version
 Now download the latest Release tarball and detached `.sha256` checksum directly
 into `/opt` so both `root` (Batch 00) and your new `<admin_user>` (Batch 10+)
 share one directory without moving files later (replace `<OWNER>` and `<TAG>`,
-for example `v4.4.1`; alternatively you may `git clone` into `/opt/vps-hardening`):
+for example `v4.4.2`; alternatively you may `git clone` into `/opt/vps-hardening`):
 
 ```bash
 cd /opt
-TAG="v4.4.1"
+TAG="v4.4.2"
 BASE="https://github.com/<OWNER>/vps-hardening/releases/download/${TAG}"
 
 # Download the clean release tarball and its external SHA-256 checksum

@@ -1,4 +1,4 @@
-# Debian 13 (Trixie) VPS Hardening System (v4.4.1)
+# Debian 13 (Trixie) VPS Hardening System (v4.4.2)
 
 A plugin-based, auditable security hardening suite for personal high-sensitivity
 **Debian 13 "Trixie" (`x86_64`) KVM VPS** instances running an official Debian 13
@@ -109,14 +109,14 @@ vps-hardening/
   lib/common.sh           # Shared pure-ASCII utilities, sanitization, TTY & DoT validation
   commands/               # 6 unordered CLI command modules (apply, verify, bundle, netcheck, status, list)
   plugins/                # 12 batch-ordered hardening plugins (8 required + 4 optional)
-  tests/                  # 5-module, 173-assertion non-destructive verification suite
+  tests/                  # 5-module, 174-assertion non-destructive verification suite
   docs/
     OPERATOR_MANUAL.md    # Step-by-step beginner operator manual (proxies in Appendix A)
     ARCHITECTURE.md       # System design, plugin contract, state machine, audit rubric
   .github/                # CI verification, Release packaging, and Dependabot workflows
   AGENTS.md               # Invariants and workflow instructions for AI coding/audit agents
   SECURITY.md             # Vulnerability reporting scope and log-sanitization notice
-  CHANGELOG.md            # Release history from v3.0 through v4.4.1
+  CHANGELOG.md            # Release history from v3.0 through v4.4.2
   SHA256SUMS              # Recursive SHA-256 manifest
   .gitattributes          # Enforces LF line endings across platforms
   LICENSE                 # MIT License

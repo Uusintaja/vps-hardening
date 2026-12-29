@@ -115,7 +115,7 @@ ESC_URL="${ESC_URL//\"/\\\"}"
 case "$MODE" in
   ntfy)
     printf 'url = "%s"\n' "$ESC_URL" | \
-      /usr/bin/curl -fsSg --max-time 15 --config - -X POST \
+      /usr/bin/curl -4 -fsSg --max-time 15 --config - -X POST \
         -o /dev/null -w '%{http_code}\n' \
         -H "Content-Type: text/plain; charset=utf-8" \
         -H "Title: ${TITLE}" \
@@ -124,7 +124,7 @@ case "$MODE" in
   telegram)
     PAYLOAD="$(/usr/bin/jq -nc --arg cid "${TELEGRAM_CHAT_ID:?TELEGRAM_CHAT_ID missing}" --arg txt "[${TITLE}] ${MSG}" '{chat_id: $cid, text: $txt}')"
     printf 'url = "%s"\n' "$ESC_URL" | \
-      /usr/bin/curl -fsSg --max-time 15 --config - -X POST \
+      /usr/bin/curl -4 -fsSg --max-time 15 --config - -X POST \
         -o /dev/null -w '%{http_code}\n' \
         -H "Content-Type: application/json" \
         --data-raw "$PAYLOAD"
@@ -132,7 +132,7 @@ case "$MODE" in
   gotify)
     PAYLOAD="$(/usr/bin/jq -nc --arg t "$TITLE" --arg m "$MSG" '{title: $t, message: $m, priority: 8}')"
     printf 'url = "%s"\n' "$ESC_URL" | \
-      /usr/bin/curl -fsSg --max-time 15 --config - -X POST \
+      /usr/bin/curl -4 -fsSg --max-time 15 --config - -X POST \
         -o /dev/null -w '%{http_code}\n' \
         -H "Content-Type: application/json" \
         --data-raw "$PAYLOAD"
@@ -140,7 +140,7 @@ case "$MODE" in
   bark)
     PAYLOAD="$(/usr/bin/jq -nc --arg t "$TITLE" --arg b "$MSG" '{title: $t, body: $b}')"
     printf 'url = "%s"\n' "$ESC_URL" | \
-      /usr/bin/curl -fsSg --max-time 15 --config - -X POST \
+      /usr/bin/curl -4 -fsSg --max-time 15 --config - -X POST \
         -o /dev/null -w '%{http_code}\n' \
         -H "Content-Type: application/json" \
         --data-raw "$PAYLOAD"
@@ -189,9 +189,18 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "${PAM_TYPE:-}" == "open_session" ]] || exit 0
-MSG="user=${PAM_USER:-unknown} from=${PAM_RHOST:-local} tty=${PAM_TTY:-unknown} at=$(date -u +%FT%TZ)"
-/usr/bin/systemd-run --no-block --quiet --collect \
-  /usr/local/sbin/vps-notify.sh "SSH Login on $(hostname)" "$MSG" >/dev/null 2>&1 || true
+_env_jmax="${HARDEN_SSH_NOTIFY_JITTER_MAX:-}"
+if [[ -r /etc/alert-webhook.env && "$(stat -c '%a:%U:%G' /etc/alert-webhook.env 2>/dev/null || true)" == "600:root:root" ]]; then
+  # shellcheck disable=SC1091
+  source /etc/alert-webhook.env
+fi
+JMAX="${_env_jmax:-${HARDEN_SSH_NOTIFY_JITTER_MAX:-20}}"
+TS="$(date -u +%FT%TZ)"
+MSG="acct=admin from=${PAM_RHOST:-local} tty=${PAM_TTY:-unknown} at=${TS}"
+HOST_TAG="$(hostname)"
+/usr/bin/systemd-run --no-block --quiet --collect /bin/bash -c \
+  'jmax="${1:-20}"; if [[ "$jmax" =~ ^[0-9]+$ ]] && (( jmax > 0 )); then sleep $(( (RANDOM % jmax) + 5 )); fi; exec /usr/local/sbin/vps-notify.sh "$2" "$3"' \
+  _ "$JMAX" "SSH Login on ${HOST_TAG}" "$MSG" >/dev/null 2>&1 || true
 exit 0
 EOF
   chmod 0700 /usr/local/sbin/ssh-login-notify.sh
@@ -232,9 +241,134 @@ ExecStart=/usr/local/sbin/harden-boot-notify.sh
 WantedBy=multi-user.target
 EOF
 
+  # Out-of-band SSH auth failure & preauth probe watcher (never touches PAM auth, never whitelists 127.0.0.1)
+  cat <<'EOF' > /usr/local/sbin/ssh-auth-watch.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+VPS_NOTIFY_BIN="${VPS_NOTIFY_BIN:-/usr/local/sbin/vps-notify.sh}"
+[[ -x "$VPS_NOTIFY_BIN" ]] || exit 0
+
+_env_cooldown="${HARDEN_SSH_ALERT_COOLDOWN:-}"
+if [[ -r /etc/alert-webhook.env && "$(stat -c '%a:%U:%G' /etc/alert-webhook.env 2>/dev/null || true)" == "600:root:root" ]]; then
+  # shellcheck disable=SC1091
+  source /etc/alert-webhook.env
+fi
+COOLDOWN="${_env_cooldown:-${HARDEN_SSH_ALERT_COOLDOWN:-300}}"
+[[ "$COOLDOWN" =~ ^[0-9]+$ ]] || COOLDOWN=300
+
+AUDIT_LOCK="${SSH_AUTH_WATCH_AUDIT_LOCK:-/run/vps-harden-ssh-audit.lock}"
+if [[ -e "$AUDIT_LOCK" ]]; then
+  _lock_pid="$(head -n 1 "$AUDIT_LOCK" 2>/dev/null | tr -dc '0-9' || true)"
+  if [[ -z "$_lock_pid" ]] || kill -0 "$_lock_pid" 2>/dev/null; then
+    exit 0
+  fi
+fi
+
+LOG_LINES=""
+if [[ -n "${SSH_AUTH_WATCH_INPUT_FILE:-}" && -r "${SSH_AUTH_WATCH_INPUT_FILE}" ]]; then
+  LOG_LINES="$(cat "${SSH_AUTH_WATCH_INPUT_FILE}")"
+else
+  command -v journalctl >/dev/null 2>&1 || exit 0
+  CURSOR_FILE="${SSH_AUTH_WATCH_CURSOR_FILE:-/var/lib/vps-hardening/ssh-auth-watch.cursor}"
+  CURSOR_DIR="$(dirname -- "$CURSOR_FILE")"
+  install -d -m 0700 "$CURSOR_DIR"
+  if [[ ! -f "$CURSOR_FILE" ]]; then
+    journalctl -u ssh.service -n 0 --cursor-file="$CURSOR_FILE" >/dev/null 2>&1 || true
+    [[ -f "$CURSOR_FILE" ]] && chmod 0600 "$CURSOR_FILE" 2>/dev/null || true
+    exit 0
+  fi
+  LOG_LINES="$(journalctl -u ssh.service --cursor-file="$CURSOR_FILE" -o cat --no-pager 2>/dev/null || true)"
+  [[ -f "$CURSOR_FILE" ]] && chmod 0600 "$CURSOR_FILE" 2>/dev/null || true
+fi
+
+[[ -n "$LOG_LINES" ]] || exit 0
+
+c_fail=0
+c_inv=0
+c_pre=0
+while IFS= read -r line; do
+  [[ -z "$line" ]] && continue
+  if [[ "$line" =~ (Failed[[:space:]]+(publickey|password|keyboard-interactive|none)[[:space:]]+for[[:space:]]+|maximum[[:space:]]+authentication[[:space:]]+attempts[[:space:]]+exceeded|error:[[:space:]]+PAM:[[:space:]]+Authentication[[:space:]]+failure) ]]; then
+    c_fail=$((c_fail + 1))
+  elif [[ "$line" =~ (Invalid[[:space:]]+user[[:space:]]+|input_userauth_request:[[:space:]]+invalid[[:space:]]+user[[:space:]]+|not[[:space:]]+allowed[[:space:]]+because[[:space:]]+not[[:space:]]+listed[[:space:]]+in[[:space:]]+AllowUsers) ]]; then
+    c_inv=$((c_inv + 1))
+  elif [[ "$line" =~ (Did[[:space:]]+not[[:space:]]+receive[[:space:]]+identification[[:space:]]+string[[:space:]]+from[[:space:]]+|Bad[[:space:]]+protocol[[:space:]]+version[[:space:]]+identification[[:space:]]+|Unable[[:space:]]+to[[:space:]]+negotiate[[:space:]]+with[[:space:]].*\[preauth\]|banner[[:space:]]+exchange:[[:space:]]+Connection[[:space:]]+from[[:space:]].*invalid[[:space:]]+format|(Connection[[:space:]]+(closed|reset)[[:space:]]+by|Disconnected[[:space:]]+from)[[:space:]]+(authenticating[[:space:]]+user[[:space:]]+|invalid[[:space:]]+user[[:space:]]+)?.*\[preauth\]) ]]; then
+    c_pre=$((c_pre + 1))
+  fi
+done <<< "$LOG_LINES"
+
+total=$((c_fail + c_inv + c_pre))
+(( total > 0 )) || exit 0
+
+STATE_FILE="${SSH_AUTH_WATCH_STATE_FILE:-/run/vps-harden-ssh-auth-watch.state}"
+now_epoch="$(date -u +%s)"
+LAST_SENT_EPOCH=0
+SUPPRESSED_TOTAL=0
+if [[ -r "$STATE_FILE" ]]; then
+  LAST_SENT_EPOCH="$(awk -F= '/^LAST_SENT_EPOCH=/{print $2; exit}' "$STATE_FILE" 2>/dev/null || echo 0)"
+  SUPPRESSED_TOTAL="$(awk -F= '/^SUPPRESSED_TOTAL=/{print $2; exit}' "$STATE_FILE" 2>/dev/null || echo 0)"
+  [[ "$LAST_SENT_EPOCH" =~ ^[0-9]+$ ]] || LAST_SENT_EPOCH=0
+  [[ "$SUPPRESSED_TOTAL" =~ ^[0-9]+$ ]] || SUPPRESSED_TOTAL=0
+fi
+
+write_state() {
+  local tmp_st="${STATE_FILE}.tmp.$$"
+  (
+    umask 077
+    printf 'LAST_SENT_EPOCH=%s\nSUPPRESSED_TOTAL=%s\n' "$1" "$2" > "$tmp_st"
+  )
+  chmod 0600 "$tmp_st" 2>/dev/null || true
+  mv -f "$tmp_st" "$STATE_FILE"
+}
+
+if (( now_epoch - LAST_SENT_EPOCH < COOLDOWN )); then
+  write_state "$LAST_SENT_EPOCH" "$((SUPPRESSED_TOTAL + total))"
+  exit 0
+fi
+
+TITLE="SSH Auth Anomaly on $(hostname)"
+BODY="events=${total} auth_fail=${c_fail} invalid_user=${c_inv} preauth_probe=${c_pre} prior_suppressed=${SUPPRESSED_TOTAL} action=check-ssh-journal-and-rotate-tunnel-creds at=$(date -u +%FT%TZ)"
+if "$VPS_NOTIFY_BIN" "$TITLE" "$BODY" >/dev/null 2>&1; then
+  write_state "$now_epoch" "0"
+fi
+exit 0
+EOF
+  chmod 0700 /usr/local/sbin/ssh-auth-watch.sh
+
+  cat <<'EOF' > /etc/systemd/system/harden-ssh-auth-watch.service
+[Unit]
+Description=Out-of-Band SSH Auth Failure and Preauth Probe Watcher
+After=systemd-journald.service ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ssh-auth-watch.sh
+EOF
+
+  cat <<'EOF' > /etc/systemd/system/harden-ssh-auth-watch.timer
+[Unit]
+Description=Run SSH Auth Anomaly Watcher Every 5 Minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  install -d -m 0700 /var/lib/vps-hardening
+  if command -v journalctl >/dev/null 2>&1 && [[ ! -f /var/lib/vps-hardening/ssh-auth-watch.cursor ]]; then
+    journalctl -u ssh.service -n 0 --cursor-file=/var/lib/vps-hardening/ssh-auth-watch.cursor >/dev/null 2>&1 || true
+    [[ -f /var/lib/vps-hardening/ssh-auth-watch.cursor ]] && chmod 0600 /var/lib/vps-hardening/ssh-auth-watch.cursor || true
+  fi
+
   systemctl daemon-reload
   systemctl enable harden-boot-notify.service
-  ok "Webhook alerting, SSH login PAM hook, and post-reboot health notification configured"
+  systemctl enable --now harden-ssh-auth-watch.timer
+  ok "Webhook alerting, SSH login PAM hook, post-reboot health notification, and SSH auth anomaly watcher configured"
 }
 
 cmd_verify() {
@@ -252,7 +386,7 @@ cmd_verify() {
       status="FAIL"; notes+=("env-perm-owner=${env_meta}")
     fi
     local s s_meta
-    for s in /usr/local/sbin/vps-notify.sh /usr/local/sbin/ssh-login-notify.sh /usr/local/sbin/harden-boot-notify.sh; do
+    for s in /usr/local/sbin/vps-notify.sh /usr/local/sbin/ssh-login-notify.sh /usr/local/sbin/harden-boot-notify.sh /usr/local/sbin/ssh-auth-watch.sh; do
       if [[ -f "$s" ]]; then
         s_meta="$(stat -c '%a:%U:%G' "$s" 2>/dev/null || echo invalid)"
         if [[ "$s_meta" != "700:root:root" ]]; then
@@ -265,9 +399,25 @@ cmd_verify() {
       if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
       notes+=("pam-hook-missing")
     fi
+    if [[ ! -f /usr/local/sbin/ssh-auth-watch.sh ]]; then
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("missing:ssh-auth-watch.sh")
+    fi
+    if ! grep -q 'curl -4' /usr/local/sbin/vps-notify.sh 2>/dev/null; then
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("notify-not-ipv4-pinned")
+    fi
     if command -v systemctl >/dev/null 2>&1 && ! systemctl is-enabled --quiet harden-boot-notify.service 2>/dev/null; then
       if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
       notes+=("boot-notify-not-enabled")
+    fi
+    if command -v systemctl >/dev/null 2>&1 && ! systemctl is-enabled --quiet harden-ssh-auth-watch.timer 2>/dev/null; then
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("ssh-auth-watch-not-enabled")
+    fi
+    if [[ -d /run/systemd/system && "$(svc_state harden-ssh-auth-watch.timer)" != "active" ]]; then
+      if [[ "$status" == "PASS" ]]; then status="DEGRADED"; fi
+      notes+=("ssh-auth-watch-not-active")
     fi
   fi
 
@@ -281,8 +431,10 @@ cmd_verify() {
   write_detail_header "$detail_file" "$PLUGIN_ID" "$status" "$summary"
   {
     printf 'WEBHOOK_MODE=%s\n' "$wh_mode"
-    ls -la /etc/alert-webhook.env /usr/local/sbin/vps-notify.sh /usr/local/sbin/ssh-login-notify.sh /usr/local/sbin/harden-boot-notify.sh 2>&1 || true
+    ls -la /etc/alert-webhook.env /usr/local/sbin/vps-notify.sh /usr/local/sbin/ssh-login-notify.sh /usr/local/sbin/harden-boot-notify.sh /usr/local/sbin/ssh-auth-watch.sh 2>&1 || true
     printf 'BOOT_NOTIFY_ENABLED=%s\n' "$(systemctl is-enabled harden-boot-notify.service 2>/dev/null || echo unknown)"
+    printf 'SSH_AUTH_WATCH_TIMER=%s\n' "$(svc_state harden-ssh-auth-watch.timer)"
+    printf 'SSH_AUTH_WATCH_ENABLED=%s\n' "$(systemctl is-enabled harden-ssh-auth-watch.timer 2>/dev/null || echo unknown)"
   } >> "$detail_file"
 
   case "$status" in
